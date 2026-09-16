@@ -42,17 +42,65 @@ ReasoningCycleMode = Literal["autonomous", "shadow", "strict"]
 ReasoningCycleStatus = Literal["queued", "running", "waiting_approval", "waiting_auth", "stopped", "succeeded", "partial", "failed", "cancelled"]
 ReasoningHypothesisStatus = Literal["proposed", "testable", "supported", "contradicted", "inconclusive", "blocked", "closed"]
 ReasoningActionType = Literal["observe", "hypothesize", "run_read_only", "propose_payload", "request_approval", "stop"]
-ReasoningActionStatus = Literal["proposed", "accepted", "rejected", "blocked", "queued", "completed"]
+ReasoningActionStatus = Literal["proposed", "accepted", "rejected", "blocked", "queued", "running", "completed", "cancelled"]
 ReasoningSearchStrategy = Literal["best_first", "beam", "bounded_backtrack", "explore_exploit"]
 ReasoningBranchStatus = Literal[
     "proposed", "ready", "running", "backtracking", "blocked", "stale",
-    "succeeded", "closed", "failed", "cancelled",
+    "succeeded", "closed", "failed", "cancelled", "waiting",
 ]
 ReasoningTransitionType = Literal[
     "created", "selected", "expanded", "replanned", "backtracked",
-    "blocked", "stale", "closed", "recovered",
+    "blocked", "stale", "closed", "recovered", "cancel_to_waiting",
 ]
 ReportClaimType = Literal["finding", "impact", "reproduction", "remediation", "chain", "summary"]
+
+
+_LEGACY_FAILURE_PREFIX_RE = re.compile(
+    r"^(?:\[[^\]]{1,80}\]\s*)?"
+    r"(?:(?:[A-Za-z][A-Za-z0-9_./&() -]{0,100})\s+)?"
+    r"(?P<kind>error|failed|failure)\s*:\s*"
+    r"(?P<detail>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _legacy_failure_signal(raw: str) -> Optional[Dict[str, str]]:
+    """Return a clear status-prefix failure from legacy free-form output.
+
+    Legacy adapters use inconsistent labels such as ``SQLi scan error:`` or
+    ``Request failed:``. Only a line/sentence segment whose status word is
+    immediately followed by a colon is classified; ordinary scanner prose
+    remains an observation.
+    """
+    segments: List[str] = []
+    for line in str(raw or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        segments.append(stripped)
+        segments.extend(
+            item.strip()
+            for item in re.split(r"(?<=[.!?])\s+", stripped)
+            if item.strip()
+        )
+
+    for segment in segments:
+        # Do not turn a successful diagnostic such as ``No error: ...`` into
+        # a failure merely because the generic prefix regex permits a label
+        # before ``error:``.
+        if re.match(
+            r"^(?:no|without|zero)\s+(?:errors?|failures?)\s*:",
+            segment,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        match = _LEGACY_FAILURE_PREFIX_RE.match(segment)
+        if match:
+            return {
+                "kind": match.group("kind").lower(),
+                "detail": match.group("detail").strip(),
+            }
+    return None
 
 
 def now_iso() -> str:
@@ -423,6 +471,7 @@ class ReasoningCycleV1(ContractModel):
     snapshot_digest: str = ""
     config_digest: str = ""
     model_id: str = ""
+    reasoning_role: str = "reasoning"
     prompt_version: str = ""
     action_budget: Optional[int] = Field(default=None, ge=0)
     cycle_number: int = Field(default=1, ge=1)
@@ -566,6 +615,7 @@ class ModelActionTraceV1(ContractModel):
     trace_id: str = Field(default_factory=lambda: f"mtrace_{uuid.uuid4().hex}")
     cycle_id: str
     model_id: str = ""
+    reasoning_role: str = "reasoning"
     provider: str = ""
     prompt_version: str = ""
     raw_output_digest: str = ""
@@ -602,6 +652,7 @@ class ModelCallTraceV1(ContractModel):
     job_id: str = ""
     model_id: str = ""
     provider: str = ""
+    reasoning_role: str = "reasoning"
     prompt_version: str = ""
     attempt_number: int = Field(default=1, ge=1, le=100)
     fallback_index: int = Field(default=0, ge=0, le=100)
@@ -624,6 +675,7 @@ class ReasoningDecisionV1(ContractModel):
     decision_id: str = Field(default_factory=lambda: f"rdec_{uuid.uuid4().hex}")
     cycle_id: str
     snapshot_digest: str = ""
+    reasoning_role: str = "reasoning"
     selected_action_ids: List[str] = Field(default_factory=list)
     rejected_action_ids: List[str] = Field(default_factory=list)
     evidence_gap_ids: List[str] = Field(default_factory=list)
@@ -698,6 +750,9 @@ class ReasoningAdaptationV1(ContractModel):
     adaptation_id: str = Field(default_factory=lambda: f"adapt_{uuid.uuid4().hex}")
     cycle_id: str
     session_id: str
+    reasoning_role: str = "reasoning"
+    role_capability_count: int = Field(default=0, ge=0)
+    role_bindable_count: int = Field(default=0, ge=0)
     strategy: ReasoningSearchStrategy = "best_first"
     selected_branch_id: str = ""
     selected_action_id: str = ""
@@ -762,7 +817,8 @@ def result_from_legacy(tool_name: str, target: str, output: Any, tool_run_id: st
     """Convert old scanner output without treating text severity markers as truth.
 
     JSON objects with explicit finding/vulnerability arrays become candidates.
-    Free-form text becomes an observation only.
+    Free-form text becomes an observation unless it contains an explicit
+    status-prefix failure such as ``Tool error:`` or ``Request failed:``.
     """
     raw = "" if output is None else output if isinstance(output, str) else json.dumps(output, default=str)
     raw = str(raw or "")
@@ -821,6 +877,9 @@ def result_from_legacy(tool_name: str, target: str, output: Any, tool_run_id: st
                 "timeout",
                 "timed out",
                 "connection",
+                "network",
+                "unreachable",
+                "refused",
                 "disconnected",
                 "proxy",
                 "temporarily",
@@ -828,7 +887,8 @@ def result_from_legacy(tool_name: str, target: str, output: Any, tool_run_id: st
             )
         )
 
-    if raw.lstrip().lower().startswith("error:"):
+    failure_signal = _legacy_failure_signal(raw)
+    if failure_signal:
         retryable = legacy_failure_retryable(raw)
         failure_code = "legacy_tool_timeout" if "timeout" in raw.lower() or "timed out" in raw.lower() else (
             "legacy_tool_transport_error" if retryable else "external_command_failed"
@@ -1217,6 +1277,9 @@ def result_from_legacy(tool_name: str, target: str, output: Any, tool_run_id: st
             (("insecure cookie", "cookie flag"), "insecure_cookie"),
             (("cors",), "cors"),
             (("open redirect", "redirect"), "open_redirect"),
+            (("xpath", "xquery"), "xpath"),
+            (("ldap", "distinguished name", "dn syntax"), "ldap"),
+            (("nosql", "mongodb", "mongo db", "couchdb"), "nosql"),
             (("blind sqli", "sql injection", "sqli"), "sqli"),
             (("xss", "cross-site scripting"), "xss"),
             (("lfi", "path traversal", "file inclusion"), "lfi"),
@@ -1255,8 +1318,15 @@ def result_from_legacy(tool_name: str, target: str, output: Any, tool_run_id: st
             "x_powered_by", "x_frame_options", "csp_frame_ancestors", "vulnerable",
             "retrieved", "content_verified", "content_type", "correlation_id",
             "oob_correlation_id", "target_attributed", "stale_callback", "parameter",
+            "correlation_status", "control_status", "control_without_callback",
+            "reproduction_status", "interaction_count", "injection_attempts",
             "param", "field_class", "server_state_changed", "privileged_field_changed",
             "reproduced", "arithmetic_result_match", "marker_seen", "timing_samples",
+            "iterations", "timing_stable", "true_condition_matches_baseline",
+            "false_condition_differs", "fingerprint", "deny_expectation",
+            "expectation_id", "semantic_result", "semantic_comparison",
+            "injection_family", "family_signal", "error_signature", "auth_bypass",
+            "bypass_confirmed", "clean_reproduction", "control_without_callback",
             "stored", "cleanup_verified", "stored_retrieval_clean_session", "escaped_control",
             "header_weak", "accessible", "verbose_error", "insecure", "cookie_insecure",
             "attacker_origin_accepted", "credentialed_request_allowed", "sensitive_response_readable",

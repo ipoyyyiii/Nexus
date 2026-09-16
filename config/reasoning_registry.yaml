@@ -1,0 +1,41 @@
+version: nexus.reasoning.registry.v1
+
+# Routing validation data only. Dispatch remains owned by the production
+# model registry; this file contains no credentials and no evaluator labels.
+matrix:
+  - provider: local
+    model_id: local-ravenx-cyberagent
+    roles:
+      - reasoning
+      - reflector
+    temperature:
+      reasoning: 0.0
+      reflector: 0.2
+    timeout_seconds: 600
+  - provider: openrouter
+    model_id: qwen3-coder-free
+    roles:
+      - reasoning
+      - mentor
+      - summarizer
+    temperature:
+      reasoning: 0.0
+      mentor: 0.2
+      summarizer: 0.3
+  - provider: tokenhub
+    model_id: tokenhub-glm-5v-turbo
+    roles:
+      - reasoning
+      - summarizer
+    temperature:
+      reasoning: 0.0
+      summarizer: 0.3
+
+fallbacks:
+  - qwen3-coder-free
+  - tokenhub-glm-5v-turbo
+
+validation:
+  evaluator_labels_external: true
+  deny_unknown_provider_role_pairs: true
+  require_unique_model_provider_pairs: true

@@ -93,6 +93,73 @@ def compare_responses(baseline: ResponseSnapshot, test: ResponseSnapshot, unique
     }
 
 
+def _safe_target_url(value: str) -> str:
+    """Keep a replay locator while removing query values and credentials."""
+    try:
+        parsed = urlsplit(str(value or ""))
+        if parsed.username or parsed.password:
+            return urlunsplit((parsed.scheme, parsed.hostname or "", parsed.path or "/", "", ""))
+        names = []
+        for pair in parsed.query.split("&"):
+            name = pair.split("=", 1)[0].strip()
+            if name and name not in names:
+                names.append(name)
+        query = urlencode([(name, "") for name in names])
+        netloc = parsed.hostname or ""
+        if parsed.port is not None:
+            netloc = f"{netloc}:{parsed.port}"
+        return urlunsplit((parsed.scheme.lower(), netloc.lower(), parsed.path or "/", query, ""))
+    except (TypeError, ValueError):
+        return redact(str(value or ""))[:4000]
+
+
+def _session_telemetry(
+    origin: str,
+    session_id: str,
+    identity_ids: Iterable[str],
+    auth_contexts: Dict[str, str],
+) -> dict[str, Any]:
+    """Project exact per-identity session directives without secret values."""
+    from core.session_rules import resolve_session_for_recon
+
+    directives = []
+    for identity_id in dict.fromkeys(str(item) for item in identity_ids if str(item)):
+        directive = resolve_session_for_recon(
+            origin,
+            session_id=session_id,
+            identity_id=identity_id,
+            auth_context_id=auth_contexts.get(identity_id, ""),
+        )
+        directives.append(directive.to_dict())
+    action = "attach"
+    if any(item.get("action") == "block_expired" for item in directives):
+        action = "block_expired"
+    elif any(item.get("action") == "require_refresh" for item in directives):
+        action = "require_refresh"
+    return {
+        "session": {
+            "session_id": session_id,
+            "action": action,
+            "identities": directives,
+        },
+        "session_action": action,
+        "interaction_log": [
+            {
+                "type": "session_attach",
+                "action": item.get("action", "anonymous"),
+                "domain": item.get("domain", ""),
+                "reason": item.get("reason", ""),
+                "session_id": item.get("session_id", ""),
+                "identity_id": item.get("identity_id", ""),
+                "auth_context_id": item.get("auth_context_id", ""),
+                "cookie_names": item.get("cookie_names", []),
+                "header_names": item.get("header_names", []),
+            }
+            for item in directives
+        ],
+    }
+
+
 def _replace(value: Any, bindings: Dict[str, Any]) -> Any:
     if isinstance(value, dict):
         return {key: _replace(item, bindings) for key, item in value.items()}
@@ -206,27 +273,66 @@ class AuthorizationReplayEngine:
             if identity_id and auth_context_id
         }
         selected_identity_ids = [str(owner_identity_id), *test_identity_ids]
+        target_url = _safe_target_url(self._url(template))
+        session_metrics = _session_telemetry(
+            template.origin,
+            session_id,
+            selected_identity_ids,
+            auth_contexts,
+        )
         missing_contexts = sorted({
             identity_id for identity_id in selected_identity_ids
             if not auth_contexts.get(identity_id)
         })
+        if not owner_identity_id or owner_identity_id in test_identity_ids:
+            return ToolResultV1(
+                tool_name="authorization_replay", category="access_control", target=target_url,
+                status="failed", summary="Authorization replay requires a distinct owner identity.",
+                metrics=session_metrics,
+                errors=[ToolErrorV1(code="invalid_owner_identity", message="owner identity must be present and distinct from every test identity")],
+            )
+        if len(set(test_identity_ids)) != len(test_identity_ids):
+            return ToolResultV1(
+                tool_name="authorization_replay", category="access_control", target=target_url,
+                status="failed", summary="Authorization replay received duplicate test identities.",
+                metrics=session_metrics,
+                errors=[ToolErrorV1(code="duplicate_test_identity", message="test identities must be unique")],
+            )
         if not test_identity_ids:
             return ToolResultV1(
-                tool_name="authorization_replay", category="access_control", target=self._url(template),
+                tool_name="authorization_replay", category="access_control", target=target_url,
                 status="failed", summary="Authorization replay requires an owner and at least one non-owner identity.",
+                metrics=session_metrics,
                 errors=[ToolErrorV1(code="missing_test_identity", message="No non-owner identity was supplied.")],
             )
         if negative_control_identity_id and negative_control_identity_id not in test_identity_ids:
             return ToolResultV1(
-                tool_name="authorization_replay", category="access_control", target=self._url(template),
+                tool_name="authorization_replay", category="access_control", target=target_url,
                 status="failed", summary="The negative control must be one of the selected non-owner identities.",
+                metrics=session_metrics,
                 errors=[ToolErrorV1(code="invalid_negative_control", message="Negative control identity is outside the selected test identities.")],
+            )
+        if template.session_id != session_id or resource.session_id != session_id:
+            return ToolResultV1(
+                tool_name="authorization_replay", category="access_control", target=target_url,
+                status="failed", summary="Authorization replay rejected a cross-session template or resource.",
+                metrics=session_metrics,
+                errors=[ToolErrorV1(code="session_scope_mismatch", message="template and resource must belong to the requested session")],
             )
         if missing_contexts:
             return ToolResultV1(
-                tool_name="authorization_replay", category="access_control", target=self._url(template),
+                tool_name="authorization_replay", category="access_control", target=target_url,
                 status="failed", summary="Authorization replay requires explicit isolated auth contexts.",
+                metrics=session_metrics,
                 errors=[ToolErrorV1(code="missing_auth_context", message="Missing auth context for: " + ", ".join(missing_contexts))],
+            )
+        if session_metrics.get("session_action") in {"block_expired", "require_refresh"}:
+            code = "session_expired" if session_metrics["session_action"] == "block_expired" else "session_refresh_required"
+            return ToolResultV1(
+                tool_name="authorization_replay", category="access_control", target=target_url,
+                status="failed", summary="Authorization replay rejected an unusable session directive.",
+                metrics=session_metrics,
+                errors=[ToolErrorV1(code=code, message="The selected session directive is not usable.")],
             )
         resource_value = resource.metadata.get("runtime_locator", resource.locator_redacted)
         if resource_value is not None:
@@ -240,8 +346,9 @@ class AuthorizationReplayEngine:
             control_expectation and control_expectation.expected == "deny"
         ):
             return ToolResultV1(
-                tool_name="authorization_replay", category="access_control", target=self._url(template),
+                tool_name="authorization_replay", category="access_control", target=target_url,
                 status="failed", summary="The negative control has no explicit deny expectation for this resource.",
+                metrics=session_metrics,
                 errors=[ToolErrorV1(code="missing_negative_control_expectation", message="Provide an observed deny expectation or mark the observed resource as a private canary.")],
             )
         run = replay_run or AuthorizationReplayRunV1(
@@ -268,12 +375,21 @@ class AuthorizationReplayEngine:
         except Exception as exc:
             run.status = "failed"
             return ToolResultV1(
-                tool_name="authorization_replay", category="access_control", target=self._url(template),
+                tool_name="authorization_replay", category="access_control", target=target_url,
                 status="failed", summary="Owner baseline request failed.",
-                errors=[{"code": "baseline_failed", "message": str(exc)}],
+                metrics={**session_metrics, "baseline_request_failed": True},
+                errors=[ToolErrorV1(
+                    code="baseline_failed",
+                    message="Owner baseline request failed.",
+                    retryable=True,
+                    details={"error_type": type(exc).__name__},
+                )],
             )
 
         unexpected: List[str] = []
+        confirmed_unexpected: List[str] = []
+        errors: List[ToolErrorV1] = []
+        reproduction_count = 0
         for identity_id in run.test_identity_ids:
             attempt = ReplayAttemptV1(
                 replay_run_id=run.replay_run_id, identity_id=identity_id,
@@ -312,20 +428,45 @@ class AuthorizationReplayEngine:
                     # finding. Mutations stay inconclusive unless a human
                     # supplies a separate reproduction plan.
                     if template.side_effect_class == "read":
-                        reproduced = self._request(
-                            template, identity_id, session_id, bindings, approved,
-                            auth_context_id=auth_contexts.get(identity_id, ""),
-                        )
-                        reproduction_comparison = compare_responses(baseline, reproduced, marker)
-                        observations.append(self._observation(
-                            "reproduction", template, identity_id, reproduced,
-                            run.replay_run_id, resource.fingerprint, reproduction_comparison,
-                            auth_context_id=auth_contexts.get(identity_id, ""),
-                        ))
-                        observations[-1].metadata["semantic_result"] = semantic
+                        try:
+                            reproduced = self._request(
+                                template, identity_id, session_id, bindings, approved,
+                                auth_context_id=auth_contexts.get(identity_id, ""),
+                            )
+                            reproduction_count += 1
+                            reproduction_comparison = compare_responses(baseline, reproduced, marker)
+                            observations.append(self._observation(
+                                "reproduction", template, identity_id, reproduced,
+                                run.replay_run_id, resource.fingerprint, reproduction_comparison,
+                                auth_context_id=auth_contexts.get(identity_id, ""),
+                            ))
+                            observations[-1].metadata["semantic_result"] = semantic
+                            if reproduction_comparison["resource_semantically_present"]:
+                                confirmed_unexpected.append(identity_id)
+                        except Exception as reproduction_exc:
+                            errors.append(ToolErrorV1(
+                                code="reproduction_failed",
+                                message="Clean authorization reproduction failed.",
+                                retryable=True,
+                                details={
+                                    "identity_id": identity_id,
+                                    "auth_context_id": auth_contexts.get(identity_id, ""),
+                                    "error_type": type(reproduction_exc).__name__,
+                                },
+                            ))
             except Exception as exc:
                 attempt.status = "failed"
-                attempt.comparison = {"error": str(exc)}
+                attempt.comparison = {"error_type": type(exc).__name__}
+                errors.append(ToolErrorV1(
+                    code="replay_failed",
+                    message="Authorization replay attempt failed.",
+                    retryable=True,
+                    details={
+                        "identity_id": identity_id,
+                        "auth_context_id": auth_contexts.get(identity_id, ""),
+                        "error_type": type(exc).__name__,
+                    },
+                ))
             attempts.append(attempt)
 
         candidate_findings = []

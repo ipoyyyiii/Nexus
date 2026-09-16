@@ -19,19 +19,21 @@ import base64
 import json
 import os
 import random
+import re
 import string
 import time
 import threading
 import uuid
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from core.tool_transport import guarded_requests as requests
-from typing import Optional, Dict, Any, Callable, List
+from typing import Optional, Dict, Any, Callable, List, Literal, Iterable
 from urllib.parse import quote, urlencode
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from core.oob_correlation import correlate_interactions
+from core.oob_correlation import OobCorrelationResult, correlate_interactions
 
 
 # ============================================================
@@ -46,6 +48,87 @@ OOB_SERVER_URL = os.environ.get("OOB_SERVER_URL", "")
 OOB_LOGS_ENDPOINT = os.environ.get("OOB_LOGS_ENDPOINT", "")
 OOB_POLL_TIMEOUT = 10  # seconds
 OOB_POLL_INTERVAL = 2  # seconds between polls
+
+
+OOB_DEFAULT_BUDGETS = {
+    "ssrf": 8,
+    "xxe": 4,
+    "log4j": 5,
+    "rce": 6,
+}
+
+OobLedgerStatus = Literal["correlated", "missing", "stale", "ambiguous"]
+OobControlStatus = Literal["not_checked", "clean", "contaminated", "inconclusive"]
+OobReproductionStatus = Literal["not_checked", "fresh", "reused", "inconclusive"]
+
+
+@dataclass(frozen=True)
+class OobLedgerV1:
+    """Redacted, typed ledger for one OOB injection/poll decision.
+
+    The ledger intentionally stores digests and counts rather than raw
+    callback requests.  A correlated callback is still only an observation;
+    promotion to a validated finding remains the responsibility of the proof
+    and validation layers.
+    """
+
+    schema_version: Literal["1.0"] = "1.0"
+    correlation_id: str = ""
+    callback_domain: str = ""
+    vuln_type: str = ""
+    issued_at: Optional[str] = None
+    poll_duration: float = 0.0
+    status: OobLedgerStatus = "missing"
+    matched_count: int = 0
+    target_attributed: bool = False
+    stale_callback: bool = False
+    interaction_digests: tuple[str, ...] = ()
+    injection_attempts: int = 0
+    protocols_seen: tuple[str, ...] = ()
+    control_correlation_id: str = ""
+    control_status: OobControlStatus = "not_checked"
+    control_without_callback: bool = False
+    reproduction_correlation_id: str = ""
+    reproduction_status: OobReproductionStatus = "not_checked"
+    reproduction_target_attributed: bool = False
+    reproduction_stale_callback: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        result = asdict(self)
+        result["interaction_digests"] = list(self.interaction_digests)
+        result["protocols_seen"] = list(self.protocols_seen)
+        return result
+
+    def model_dump(self, *, mode: str = "json") -> Dict[str, Any]:
+        return self.to_dict()
+
+
+_CORRELATION_TOKEN_CHARS = r"A-Za-z0-9_-"
+
+
+def _contains_exact_correlation(value: Any, correlation_id: str) -> bool:
+    """Match a correlation ID as a complete token, never as a substring."""
+
+    token = str(correlation_id or "").strip()
+    if not token:
+        return False
+    pattern = re.compile(
+        rf"(?<![{_CORRELATION_TOKEN_CHARS}]){re.escape(token)}"
+        rf"(?![{_CORRELATION_TOKEN_CHARS}])",
+        flags=re.IGNORECASE,
+    )
+    return bool(pattern.search(str(value or "")))
+
+
+def _string_values(value: Any) -> Iterable[str]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _string_values(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _string_values(item)
+    elif isinstance(value, str):
+        yield value
 
 
 def _random_id(length: int = 6) -> str:
@@ -456,6 +539,101 @@ class OOBEngine:
             "subdomain": subdomain,
         }
 
+    # ── Policy and ledger helpers ────────────────────────────────────────────
+
+    def budget_for(self, vuln_type: str, attack_policy: Any = None) -> int:
+        """Return the bounded OOB attempt budget for a vulnerability family.
+
+        The family ceiling is part of the 2C OOB policy.  When an
+        ``AttackPolicyV1`` is supplied, its tighter policy budget wins.  A
+        missing or invalid policy never widens the OOB ceiling and invalid
+        policy input fails closed with a zero budget.
+        """
+
+        family = str(vuln_type or "").strip().lower().replace("-", "_")
+        aliases = {
+            "blind_ssrf": "ssrf",
+            "oob_ssrf": "ssrf",
+            "blind_xxe": "xxe",
+            "log_shell": "log4j",
+            "log4shell": "log4j",
+            "oob_rce": "rce",
+        }
+        family = aliases.get(family, family)
+        ceiling = int(OOB_DEFAULT_BUDGETS.get(family, 0))
+        if ceiling <= 0:
+            return 0
+        if attack_policy is None:
+            return ceiling
+
+        try:
+            from core.attack_policy import budget_for as attack_budget_for
+
+            policy_budget = int(attack_budget_for(attack_policy, f"{family}_oob"))
+        except Exception:
+            return 0
+        if policy_budget <= 0:
+            return 0
+        return min(ceiling, policy_budget)
+
+    @staticmethod
+    def _protocols_seen(interactions: Iterable[Dict[str, Any]]) -> tuple[str, ...]:
+        protocols = {
+            str(item.get("protocol") or "unknown").strip().lower()
+            for item in interactions or ()
+            if isinstance(item, dict)
+        }
+        return tuple(sorted(item for item in protocols if item))
+
+    def _build_oob_ledger(
+        self,
+        correlation_id: str,
+        *,
+        vuln_type: str,
+        issued_at: Optional[datetime],
+        poll_duration: float,
+        correlation: Optional[OobCorrelationResult],
+        interactions: Iterable[Dict[str, Any]],
+        injection_attempts: int,
+        control_correlation_id: str = "",
+        control_status: OobControlStatus = "not_checked",
+        control_without_callback: bool = False,
+        reproduction_correlation_id: str = "",
+        reproduction_status: OobReproductionStatus = "not_checked",
+        reproduction_target_attributed: bool = False,
+        reproduction_stale_callback: bool = False,
+    ) -> Dict[str, Any]:
+        status = correlation.status if correlation else "missing"
+        if status not in {"correlated", "missing", "stale", "ambiguous"}:
+            status = "missing"
+        issued = issued_at.astimezone(timezone.utc).isoformat() if issued_at else None
+        ledger = OobLedgerV1(
+            correlation_id=str(correlation_id or ""),
+            callback_domain=f"{correlation_id}.{self.domain}",
+            vuln_type=str(vuln_type or "unknown"),
+            issued_at=issued,
+            poll_duration=round(max(0.0, float(poll_duration)), 2),
+            status=status,
+            matched_count=int(correlation.matched_count) if correlation else 0,
+            target_attributed=bool(correlation and correlation.target_attributed),
+            stale_callback=bool(correlation and correlation.stale_callback),
+            interaction_digests=(
+                tuple(correlation.interaction_digests)
+                if correlation
+                else ()
+            ),
+            injection_attempts=max(0, int(injection_attempts)),
+            protocols_seen=self._protocols_seen(interactions),
+            control_correlation_id=str(control_correlation_id or ""),
+            control_status=control_status if control_status in {"not_checked", "clean", "contaminated", "inconclusive"} else "inconclusive",
+            control_without_callback=bool(control_without_callback),
+            reproduction_correlation_id=str(reproduction_correlation_id or ""),
+            reproduction_status=reproduction_status if reproduction_status in {"not_checked", "fresh", "reused", "inconclusive"} else "inconclusive",
+            reproduction_target_attributed=bool(reproduction_target_attributed),
+            reproduction_stale_callback=bool(reproduction_stale_callback),
+        )
+        return ledger.to_dict()
+
     # ── Polling ───────────────────────────────────────────────────────────────
 
     def poll_logs(
@@ -463,6 +641,9 @@ class OOBEngine:
         correlation_id: str,
         timeout: int = OOB_POLL_TIMEOUT,
         interval: float = OOB_POLL_INTERVAL,
+        issued_at: Optional[datetime] = None,
+        vuln_type: str = "",
+        injection_attempts: int = 0,
     ) -> Dict[str, Any]:
         """
         Poll interactsh server logs for cek apakah ada interaction
@@ -478,9 +659,10 @@ class OOBEngine:
             }
         """
         start_time = time.monotonic()
-        issued_at = datetime.now(timezone.utc)
+        issued_at = issued_at or datetime.now(timezone.utc)
         last_error = None
         last_correlation = None
+        last_matches: List[Dict[str, Any]] = []
 
         while (time.monotonic() - start_time) < timeout:
             try:
@@ -490,6 +672,7 @@ class OOBEngine:
                     self._interaction_cache.extend(self._interactsh_client.poll())
                     self._interaction_cache = self._interaction_cache[-2000:]
                     matches = self._find_matches(correlation_id, self._interaction_cache)
+                    last_matches = matches
                     correlation = correlate_interactions(
                         correlation_id,
                         matches,
@@ -509,6 +692,15 @@ class OOBEngine:
                         "target_attributed": correlation.target_attributed,
                         "stale_callback": correlation.stale_callback,
                         "poll_duration": round(elapsed, 2),
+                        "oob_ledger": self._build_oob_ledger(
+                            correlation_id,
+                            vuln_type=vuln_type or str(correlation_id).split("-", 1)[0],
+                            issued_at=issued_at,
+                            poll_duration=elapsed,
+                            correlation=correlation,
+                            interactions=matches,
+                            injection_attempts=injection_attempts,
+                        ),
                         "poc_details": {
                             "correlation_id": correlation_id,
                             "callback_domain": f"{correlation_id}.{self.domain}",
@@ -531,6 +723,15 @@ class OOBEngine:
         # Timeout reached — no interaction found
         elapsed = time.monotonic() - start_time
         inconclusive = bool(last_correlation and last_correlation.status in {"stale", "ambiguous"})
+        ledger = self._build_oob_ledger(
+            correlation_id,
+            vuln_type=vuln_type or str(correlation_id).split("-", 1)[0],
+            issued_at=issued_at,
+            poll_duration=elapsed,
+            correlation=last_correlation,
+            interactions=last_matches,
+            injection_attempts=injection_attempts,
+        )
         return {
             "status": "inconclusive" if inconclusive else "secure",
             "found": False,
@@ -540,70 +741,28 @@ class OOBEngine:
             "correlation_status": last_correlation.status if last_correlation else "missing",
             "target_attributed": False,
             "stale_callback": bool(last_correlation and last_correlation.stale_callback),
+            "oob_ledger": ledger,
             "poc_details": {},
         }
 
     def _find_matches(self, correlation_id: str, interactions: list) -> list:
         """
-        Cari correlation_id di dalam interactions.
-        Support DNS, HTTP, LDAP, SMTP protocols.
+        Cari correlation_id sebagai exact token di dalam interactions.
+
+        Support DNS, HTTP, LDAP, SMTP, dan adapter fields lain tanpa
+        substring matching.  Misalnya ``ssrf-ab12`` tidak boleh match
+        ``ssrf-ab123`` atau ``prefix-ssrf-ab12-suffix``.
         """
         matches = []
-        cid_lower = correlation_id.lower()
 
         for interaction in interactions:
             if not isinstance(interaction, dict):
                 continue
-
-            # Check full-id field
-            full_id = str(interaction.get("full-id", "")).lower()
-            if cid_lower in full_id:
+            if any(
+                _contains_exact_correlation(value, correlation_id)
+                for value in _string_values(interaction)
+            ):
                 matches.append(interaction)
-                continue
-
-            # Check subdomain/remote-address
-            remote = str(interaction.get("remote-address", "")).lower()
-            if cid_lower in remote:
-                matches.append(interaction)
-                continue
-
-            # Check protocol-specific fields
-            protocol = str(interaction.get("protocol", "")).lower()
-
-            if protocol == "dns":
-                # Check DNS query
-                dns_q = str(interaction.get("q", interaction.get("dns", {}).get("query", ""))).lower()
-                if cid_lower in dns_q:
-                    matches.append(interaction)
-                    continue
-
-            elif protocol == "http":
-                # Check HTTP request path/headers
-                http_raw = str(interaction.get("raw", interaction.get("http", {}).get("request", ""))).lower()
-                if cid_lower in http_raw:
-                    matches.append(interaction)
-                    continue
-
-            elif protocol == "ldap":
-                # Check LDAP DN
-                ldap_dn = str(interaction.get("dn", interaction.get("ldap", {}).get("dn", ""))).lower()
-                if cid_lower in ldap_dn:
-                    matches.append(interaction)
-                    continue
-
-            elif protocol == "smtp":
-                # Check SMTP sender/recipients
-                smtp_from = str(interaction.get("from", "")).lower()
-                smtp_to = str(interaction.get("to", "")).lower()
-                if cid_lower in smtp_from or cid_lower in smtp_to:
-                    matches.append(interaction)
-                    continue
-
-            # Fallback: check all string values
-            for v in interaction.values():
-                if isinstance(v, str) and cid_lower in v.lower():
-                    matches.append(interaction)
-                    break
 
         return matches
 
@@ -615,20 +774,35 @@ class OOBEngine:
         params: str = "",
         headers_json: str = "",
         exec_logger=None,
+        attack_policy: Any = None,
+        insertion_points: Any = None,
     ) -> Dict[str, Any]:
         """
-        Full blind SSRF test:
-        1. Generate OOB payload
-        2. Inject ke target parameters/headers
-        3. Poll for verify callback
+        Full blind SSRF test with a typed differential OOB proof envelope.
+
+        The primary run, a no-injection control, and (when a primary callback
+        is observed) a fresh reproduction use different correlation IDs.  A
+        callback is therefore only a candidate signal until the control is
+        clean and the reproduction is fresh; the deterministic validator still
+        owns the final promotion decision.
+
+        ``insertion_points`` (from ``core.insertion_points``) optionally
+        replaces the default query/header/cookie candidate list with the
+        deterministic cartesian enumerator. Each point carries
+        ``location``/``name``; the shared family budget still caps attempts.
         """
         from core.rate_limiter import rate_limiter
+        try:
+            from core.oob_policy import resolve_points as _resolve_oob_points
+        except Exception:
+            _resolve_oob_points = None
         domain = _domain_of(url)
 
         self._ensure_interactsh_session()
         ssrf_payload = self.build_ssrf_payload()
         cid = ssrf_payload["correlation_id"]
         callback_url = ssrf_payload["callback_url"]
+        issued_at = datetime.now(timezone.utc)
 
         if exec_logger:
             exec_logger.add_log("OOB Blind SSRF", "START",
@@ -641,25 +815,6 @@ class OOBEngine:
             "webhook", "endpoint", "api", "service",
         ]
 
-        inject_success = False
-        inject_details = []
-
-        # Test parameter injection
-        for param in param_list[:8]:
-            try:
-                rate_limiter.wait(domain)
-                test_url = f"{url}{'&' if '?' in url else '?'}{param}={quote(callback_url)}"
-                resp = requests.get(test_url, timeout=8, verify=False, allow_redirects=False)
-                inject_details.append({
-                    "param": param,
-                    "status": resp.status_code,
-                    "method": "GET",
-                })
-                inject_success = True
-            except Exception as e:
-                inject_details.append({"param": param, "error": str(e)})
-
-        # Test header injection
         custom_headers = {}
         if headers_json:
             try:
@@ -667,31 +822,160 @@ class OOBEngine:
             except Exception:
                 pass
 
-        for header_name, header_val in ssrf_payload["header_payloads"].items():
-            try:
-                rate_limiter.wait(domain)
-                resp = requests.get(
-                    url,
-                    headers={**custom_headers, header_name: header_val},
-                    timeout=8, verify=False, allow_redirects=False
-                )
-                inject_details.append({
-                    "header": header_name,
-                    "status": resp.status_code,
-                    "method": "HEADER",
-                })
-            except Exception as e:
-                inject_details.append({"header": header_name, "error": str(e)})
+        header_items = list(ssrf_payload["header_payloads"].items())
+        cookie_items = [(param, callback_url) for param in param_list]
+        candidates = []
+        for index in range(max(len(param_list), len(header_items), len(cookie_items))):
+            if index < len(param_list):
+                candidates.append(("query", param_list[index], callback_url))
+            if index < len(header_items):
+                header_name, header_value = header_items[index]
+                candidates.append(("header", header_name, header_value))
+            if index < len(cookie_items):
+                cookie_name, cookie_value = cookie_items[index]
+                candidates.append(("cookie", cookie_name, cookie_value))
+
+        budget = self.budget_for("ssrf", attack_policy)
+
+        if insertion_points and _resolve_oob_points is not None:
+            resolved = _resolve_oob_points(insertion_points, param_list, budget)
+            candidates = []
+            for point in resolved:
+                if isinstance(point, dict):
+                    location = str(point.get("location") or "query")
+                    name = str(point.get("name") or "")
+                else:
+                    location, name = "query", str(point)
+                if not name:
+                    continue
+                if location == "header":
+                    header_value = dict(header_items).get(name, callback_url)
+                    candidates.append(("header", name, header_value))
+                elif location == "cookie":
+                    candidates.append(("cookie", name, callback_url))
+                else:
+                    candidates.append(("query", name, callback_url))
+
+        def inject(probe_payload: Dict[str, Any], probe_budget: int) -> List[Dict[str, Any]]:
+            """Dispatch one bounded probe set and keep only redacted metadata."""
+            probe_callback = str(probe_payload.get("callback_url") or "")
+            probe_candidates = []
+            for index in range(max(len(param_list), len(probe_payload.get("header_payloads") or {}), len(cookie_items))):
+                if index < len(param_list):
+                    probe_candidates.append(("query", param_list[index], probe_callback))
+                header_values = list((probe_payload.get("header_payloads") or {}).items())
+                if index < len(header_values):
+                    header_name, header_value = header_values[index]
+                    probe_candidates.append(("header", header_name, header_value))
+                if index < len(cookie_items):
+                    cookie_name, _ = cookie_items[index]
+                    probe_candidates.append(("cookie", cookie_name, probe_callback))
+
+            details: List[Dict[str, Any]] = []
+            for location, name, value in probe_candidates[:max(0, probe_budget)]:
+                try:
+                    rate_limiter.wait(domain)
+                    if location == "query":
+                        test_url = f"{url}{'&' if '?' in url else '?'}{name}={quote(value)}"
+                        resp = requests.get(test_url, timeout=8, verify=False, allow_redirects=False)
+                        method = "GET"
+                    elif location == "header":
+                        resp = requests.get(
+                            url,
+                            headers={**custom_headers, name: value},
+                            timeout=8,
+                            verify=False,
+                            allow_redirects=False,
+                        )
+                        method = "HEADER"
+                    else:
+                        resp = requests.get(
+                            url,
+                            headers=custom_headers,
+                            cookies={name: value},
+                            timeout=8,
+                            verify=False,
+                            allow_redirects=False,
+                        )
+                        method = "COOKIE"
+                    details.append({"location": location, "name": name, "status": resp.status_code, "method": method})
+                except Exception as exc:
+                    details.append({"location": location, "name": name, "error": type(exc).__name__})
+            return details
+
+        # One shared budget covers query, header, and cookie branches for the
+        # primary injection run.  The clean control deliberately sends no
+        # request containing its callback domain.
+        inject_details = inject(ssrf_payload, budget)
 
         # Poll for OOB interaction
         if exec_logger:
             exec_logger.add_log("OOB Blind SSRF", "PROCESSING",
                 f"Polling OOB server for correlation_id: {cid}")
 
-        poll_result = self.poll_logs(cid)
+        poll_result = self.poll_logs(
+            cid,
+            issued_at=issued_at,
+            vuln_type="ssrf",
+            injection_attempts=len(inject_details),
+        )
+
+        control_payload = self.build_ssrf_payload()
+        control_cid = control_payload["correlation_id"]
+        control_issued_at = datetime.now(timezone.utc)
+        control_poll = self.poll_logs(
+            control_cid,
+            issued_at=control_issued_at,
+            vuln_type="ssrf",
+            injection_attempts=0,
+        )
+        if control_poll.get("found"):
+            control_status: OobControlStatus = "contaminated"
+        elif control_poll.get("status") == "secure" and control_poll.get("correlation_status") == "missing":
+            control_status = "clean"
+        else:
+            control_status = "inconclusive"
+
+        reproduction_payload: Dict[str, Any] = {}
+        reproduction_poll: Dict[str, Any] = {}
+        reproduction_cid = ""
+        reproduction_status: OobReproductionStatus = "not_checked"
+        reproduction_details: List[Dict[str, Any]] = []
+        if poll_result.get("found"):
+            reproduction_payload = self.build_ssrf_payload()
+            reproduction_cid = reproduction_payload["correlation_id"]
+            reproduction_issued_at = datetime.now(timezone.utc)
+            reproduction_details = inject(reproduction_payload, budget)
+            reproduction_poll = self.poll_logs(
+                reproduction_cid,
+                issued_at=reproduction_issued_at,
+                vuln_type="ssrf",
+                injection_attempts=len(reproduction_details),
+            )
+            if reproduction_poll.get("found") and reproduction_poll.get("correlation_status") == "correlated":
+                reproduction_status = "fresh"
+            elif reproduction_poll.get("correlation_status") in {"stale", "ambiguous"}:
+                reproduction_status = "inconclusive"
+            else:
+                reproduction_status = "inconclusive"
+
+        primary_ledger = dict(poll_result.get("oob_ledger") or {})
+        primary_ledger.update({
+            "control_correlation_id": control_cid,
+            "control_status": control_status,
+            "control_without_callback": control_status == "clean",
+            "reproduction_correlation_id": reproduction_cid,
+            "reproduction_status": reproduction_status,
+            "reproduction_target_attributed": bool(reproduction_poll.get("target_attributed")),
+            "reproduction_stale_callback": bool(reproduction_poll.get("stale_callback")),
+        })
 
         result = {
-            "status": poll_result["status"],
+            "status": (
+                "vulnerable"
+                if poll_result.get("found")
+                else poll_result["status"]
+            ),
             "found": poll_result["found"],
             "correlation_id": cid,
             "callback_url": callback_url,
@@ -699,7 +983,20 @@ class OOBEngine:
             "injection_details": inject_details,
             "poll_duration": poll_result["poll_duration"],
             "interactions": poll_result.get("interactions", []),
+            "oob_ledger": primary_ledger,
             "poc_details": poll_result.get("poc_details", {}),
+            "correlation_status": poll_result.get("correlation_status", "missing"),
+            "target_attributed": bool(poll_result.get("target_attributed")),
+            "stale_callback": bool(poll_result.get("stale_callback")),
+            "control_correlation_id": control_cid,
+            "control_status": control_status,
+            "control_without_callback": control_status == "clean",
+            "reproduction_correlation_id": reproduction_cid,
+            "reproduction_status": reproduction_status,
+            "reproduction_target_attributed": bool(reproduction_poll.get("target_attributed")),
+            "reproduction_stale_callback": bool(reproduction_poll.get("stale_callback")),
+            "reproduction_injection_attempts": len(reproduction_details),
+            "reproduction_injection_details": reproduction_details,
         }
 
         if exec_logger:
@@ -714,6 +1011,7 @@ class OOBEngine:
         url: str,
         content_type: str = "application/xml",
         exec_logger=None,
+        attack_policy: Any = None,
     ) -> Dict[str, Any]:
         """
         Full blind XXE test:
@@ -723,6 +1021,7 @@ class OOBEngine:
         """
         from core.rate_limiter import rate_limiter
         domain = _domain_of(url)
+        issued_at = datetime.now(timezone.utc)
 
         self._ensure_interactsh_session()
         xxe_payload = self.build_xxe_payload()
@@ -735,8 +1034,18 @@ class OOBEngine:
 
         inject_details = []
 
-        # Test each XXE payload
-        for payload_name, payload_xml in xxe_payload["payloads"].items():
+        budget = self.budget_for("xxe", attack_policy)
+
+        # The SVG upload payload is intentionally not dispatched here: upload
+        # is a mutation and 2C does not grant automatic mutation permission.
+        payload_items = [
+            (name, value)
+            for name, value in xxe_payload["payloads"].items()
+            if name != "svg_upload"
+        ]
+
+        # One shared budget covers all passive/read-only-safe XXE probes.
+        for payload_name, payload_xml in payload_items[:budget]:
             try:
                 rate_limiter.wait(domain)
                 resp = requests.post(
@@ -753,27 +1062,17 @@ class OOBEngine:
             except Exception as e:
                 inject_details.append({"payload": payload_name, "error": str(e)})
 
-        # Also try SVG upload if URL looks like upload endpoint
-        if any(kw in url.lower() for kw in ["upload", "import", "file", "image"]):
-            try:
-                rate_limiter.wait(domain)
-                svg_content = xxe_payload["payloads"]["svg_upload"].encode()
-                files = {"file": ("payload.svg", svg_content, "image/svg+xml")}
-                resp = requests.post(url, files=files, timeout=8, verify=False)
-                inject_details.append({
-                    "payload": "svg_upload_file",
-                    "status": resp.status_code,
-                    "method": "FILE_UPLOAD",
-                })
-            except Exception as e:
-                inject_details.append({"payload": "svg_upload_file", "error": str(e)})
-
         # Poll for OOB interaction
         if exec_logger:
             exec_logger.add_log("OOB Blind XXE", "PROCESSING",
                 f"Polling OOB server for correlation_id: {cid}")
 
-        poll_result = self.poll_logs(cid)
+        poll_result = self.poll_logs(
+            cid,
+            issued_at=issued_at,
+            vuln_type="xxe",
+            injection_attempts=len(inject_details),
+        )
 
         result = {
             "status": poll_result["status"],
@@ -785,6 +1084,7 @@ class OOBEngine:
             "injection_details": inject_details,
             "poll_duration": poll_result["poll_duration"],
             "interactions": poll_result.get("interactions", []),
+            "oob_ledger": poll_result.get("oob_ledger", {}),
             "poc_details": poll_result.get("poc_details", {}),
         }
 
@@ -800,6 +1100,8 @@ class OOBEngine:
         url: str,
         params: str = "",
         exec_logger=None,
+        attack_policy: Any = None,
+        insertion_points: Any = None,
     ) -> Dict[str, Any]:
         """
         Full Log4j JNDI injection test:
@@ -808,7 +1110,12 @@ class OOBEngine:
         3. Poll for verify callback
         """
         from core.rate_limiter import rate_limiter
+        try:
+            from core.oob_policy import resolve_points as _resolve_oob_points
+        except Exception:
+            _resolve_oob_points = None
         domain = _domain_of(url)
+        issued_at = datetime.now(timezone.utc)
 
         self._ensure_interactsh_session()
         log4j_payload = self.build_log4j_payload()
@@ -821,48 +1128,81 @@ class OOBEngine:
 
         inject_details = []
 
-        # Test via headers (most common vector)
-        for header_name, payload in log4j_payload["header_vectors"].items():
-            try:
-                rate_limiter.wait(domain)
-                resp = requests.get(
-                    url,
-                    headers={header_name: payload},
-                    timeout=8, verify=False
-                )
-                inject_details.append({
-                    "vector": f"Header: {header_name}",
-                    "payload": payload,
-                    "status": resp.status_code,
-                })
-            except Exception as e:
-                inject_details.append({"vector": f"Header: {header_name}", "error": str(e)})
-
-        # Test via parameters
         param_list = [p.strip() for p in params.split(",")] if params else [
             "q", "search", "query", "input", "data", "value",
             "name", "username", "email", "message", "text",
         ]
 
-        for param in param_list[:5]:
-            for payload_name, payload in list(log4j_payload["payloads"].items())[:3]:
-                try:
-                    rate_limiter.wait(domain)
-                    test_url = f"{url}{'&' if '?' in url else '?'}{param}={quote(payload)}"
+        header_candidates = list(log4j_payload["header_vectors"].items())
+        parameter_candidates = [
+            (param, payload_name, payload)
+            for param in param_list
+            for payload_name, payload in log4j_payload["payloads"].items()
+        ]
+        candidates = []
+        for index in range(max(len(header_candidates), len(parameter_candidates))):
+            if index < len(header_candidates):
+                header_name, payload = header_candidates[index]
+                candidates.append(("header", header_name, "", payload))
+            if index < len(parameter_candidates):
+                param, payload_name, payload = parameter_candidates[index]
+                candidates.append(("query", param, payload_name, payload))
+
+        budget = self.budget_for("log4j", attack_policy)
+        if insertion_points and _resolve_oob_points is not None:
+            resolved_params = [
+                str(p.get("name") if isinstance(p, dict) else p)
+                for p in _resolve_oob_points(insertion_points, param_list, budget)
+            ]
+            resolved_params = [p for p in resolved_params if p]
+            if resolved_params:
+                param_list = resolved_params
+                parameter_candidates = [
+                    (param, payload_name, payload)
+                    for param in param_list
+                    for payload_name, payload in log4j_payload["payloads"].items()
+                ]
+                candidates = []
+                for index in range(max(len(header_candidates), len(parameter_candidates))):
+                    if index < len(header_candidates):
+                        header_name, payload = header_candidates[index]
+                        candidates.append(("header", header_name, "", payload))
+                    if index < len(parameter_candidates):
+                        param, payload_name, payload = parameter_candidates[index]
+                        candidates.append(("query", param, payload_name, payload))
+        for location, name, payload_name, payload in candidates[:budget]:
+            vector = (
+                f"Header: {name}"
+                if location == "header"
+                else f"Param: {name} ({payload_name})"
+            )
+            try:
+                rate_limiter.wait(domain)
+                if location == "header":
+                    resp = requests.get(
+                        url,
+                        headers={name: payload},
+                        timeout=8,
+                        verify=False,
+                    )
+                else:
+                    test_url = f"{url}{'&' if '?' in url else '?'}{name}={quote(payload)}"
                     resp = requests.get(test_url, timeout=8, verify=False)
-                    inject_details.append({
-                        "vector": f"Param: {param} ({payload_name})",
-                        "status": resp.status_code,
-                    })
-                except Exception as e:
-                    inject_details.append({"vector": f"Param: {param}", "error": str(e)})
+                inject_details.append({"vector": vector, "status": resp.status_code})
+            except Exception as e:
+                inject_details.append({"vector": vector, "error": str(e)})
 
         # Poll for OOB interaction
         if exec_logger:
             exec_logger.add_log("OOB Log4j", "PROCESSING",
                 f"Polling OOB server for correlation_id: {cid}")
 
-        poll_result = self.poll_logs(cid)
+        poll_result = self.poll_logs(
+            cid,
+            issued_at=issued_at,
+            vuln_type="log4j",
+            injection_attempts=len(inject_details),
+        )
 
         result = {
             "status": poll_result["status"],
@@ -873,6 +1213,7 @@ class OOBEngine:
             "injection_details": inject_details,
             "poll_duration": poll_result["poll_duration"],
             "interactions": poll_result.get("interactions", []),
+            "oob_ledger": poll_result.get("oob_ledger", {}),
             "poc_details": poll_result.get("poc_details", {}),
         }
 
@@ -888,6 +1229,8 @@ class OOBEngine:
         url: str,
         params: str = "",
         exec_logger=None,
+        attack_policy: Any = None,
+        insertion_points: Any = None,
     ) -> Dict[str, Any]:
         """
         Full OOB OS Command Injection test:
@@ -896,7 +1239,12 @@ class OOBEngine:
         3. Poll for verify callback
         """
         from core.rate_limiter import rate_limiter
+        try:
+            from core.oob_policy import resolve_points as _resolve_oob_points
+        except Exception:
+            _resolve_oob_points = None
         domain = _domain_of(url)
+        issued_at = datetime.now(timezone.utc)
 
         self._ensure_interactsh_session()
         rce_payload = self.build_rce_oob_payload()
@@ -915,26 +1263,62 @@ class OOBEngine:
 
         inject_details = []
 
-        for param in param_list[:6]:
-            for payload_name, payload in list(rce_payload["payloads"].items())[:4]:
-                try:
-                    rate_limiter.wait(domain)
-                    test_url = f"{url}{'&' if '?' in url else '?'}{param}={quote(payload)}"
-                    resp = requests.get(test_url, timeout=8, verify=False)
-                    inject_details.append({
-                        "param": param,
-                        "payload_type": payload_name,
-                        "status": resp.status_code,
-                    })
-                except Exception as e:
-                    inject_details.append({"param": param, "error": str(e)})
+        payload_items = list(rce_payload["payloads"].items())
+        candidates = [
+            (param, payload_name, payload)
+            for index in range(max(len(param_list), len(payload_items)))
+            for param, payload_name, payload in [(
+                param_list[index % len(param_list)],
+                payload_items[index % len(payload_items)][0],
+                payload_items[index % len(payload_items)][1],
+            )]
+            if param_list and payload_items
+        ]
+
+        budget = self.budget_for("rce", attack_policy)
+        if insertion_points and _resolve_oob_points is not None:
+            resolved_params = [
+                str(p.get("name") if isinstance(p, dict) else p)
+                for p in _resolve_oob_points(insertion_points, param_list, budget)
+            ]
+            resolved_params = [p for p in resolved_params if p]
+            if resolved_params:
+                param_list = resolved_params
+                candidates = [
+                    (param, payload_name, payload)
+                    for index in range(max(len(param_list), len(payload_items)))
+                    for param, payload_name, payload in [(
+                        param_list[index % len(param_list)],
+                        payload_items[index % len(payload_items)][0],
+                        payload_items[index % len(payload_items)][1],
+                    )]
+                    if param_list and payload_items
+                ]
+        for param, payload_name, payload in candidates[:budget]:
+            try:
+                rate_limiter.wait(domain)
+                test_url = f"{url}{'&' if '?' in url else '?'}{param}={quote(payload)}"
+                resp = requests.get(test_url, timeout=8, verify=False)
+                inject_details.append({
+                    "location": "query",
+                    "param": param,
+                    "payload_type": payload_name,
+                    "status": resp.status_code,
+                })
+            except Exception as e:
+                inject_details.append({"location": "query", "param": param, "error": str(e)})
 
         # Poll for OOB interaction
         if exec_logger:
             exec_logger.add_log("OOB RCE", "PROCESSING",
                 f"Polling OOB server for correlation_id: {cid}")
 
-        poll_result = self.poll_logs(cid)
+        poll_result = self.poll_logs(
+            cid,
+            issued_at=issued_at,
+            vuln_type="rce",
+            injection_attempts=len(inject_details),
+        )
 
         result = {
             "status": poll_result["status"],
@@ -945,6 +1329,7 @@ class OOBEngine:
             "injection_details": inject_details,
             "poll_duration": poll_result["poll_duration"],
             "interactions": poll_result.get("interactions", []),
+            "oob_ledger": poll_result.get("oob_ledger", {}),
             "poc_details": poll_result.get("poc_details", {}),
         }
 
@@ -956,5 +1341,44 @@ class OOBEngine:
         return result
 
 
-# Global instance
-oob_engine = OOBEngine()
+class _UnavailableOOBEngine:
+    """Import-safe placeholder when OOB is not configured.
+
+    OOB is an optional capability.  Importing an unrelated HTTP, browser, or
+    recon tool must not crash the whole application merely because the
+    operator did not configure an Interactsh domain.  If an OOB-dependent tool
+    is actually selected, fail at that tool boundary with a clear diagnostic
+    instead of constructing malformed canaries or silently claiming coverage.
+    """
+
+    available = False
+    # A reserved, non-routable marker is sufficient for browser redirect
+    # probes, which only need a unique destination string and intentionally
+    # abort before navigating to it.  Network-backed OOB methods below still
+    # fail closed through __getattr__.
+    domain = "oob.invalid"
+
+    def generate_correlation_id(self, vuln_type: str) -> str:
+        return f"{vuln_type}-{_random_id(6)}"
+
+    def __getattr__(self, name: str):
+        def unavailable(*_args, **_kwargs):
+            raise RuntimeError(
+                f"OOB capability '{name}' unavailable: OOB_DOMAIN must be configured"
+            )
+
+        return unavailable
+
+
+# Global instance.  OOB is intentionally lazy/optional: Phase 1 and ordinary
+# recon imports remain usable without an OOB server, while OOB tool execution
+# still fails closed with an explicit typed boundary error.
+oob_engine = OOBEngine() if OOB_DOMAIN else _UnavailableOOBEngine()
+
+
+__all__ = [
+    "OOBEngine",
+    "OOB_DEFAULT_BUDGETS",
+    "OobLedgerV1",
+    "oob_engine",
+]

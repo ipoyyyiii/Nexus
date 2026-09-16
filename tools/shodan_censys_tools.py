@@ -76,12 +76,12 @@ def shodan_scanner(target: str) -> str:
     }
 
     # ── 1. Resolve domain ke IP ───────────────────────────────────────────────
-    from core.tool_transport import guarded_socket as socket
+    from core.tool_transport import guarded_dns as _guarded_dns
     target_ip = target
     if not re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', target):
         logger.add_log(tool_name, "PROCESSING", f"Resolving {target} → IP")
         try:
-            target_ip = socket.gethostbyname(target)
+            target_ip = _guarded_dns.resolver.gethostbyname(target)
             findings["resolved_ip"] = target_ip
             logger.add_log(tool_name, "SUCCESS", f"Resolved: {target} → {target_ip}")
         except Exception as e:
@@ -338,12 +338,12 @@ def censys_scanner(target: str) -> str:
     }
 
     # ── 1. Resolve domain ─────────────────────────────────────────────────────
-    from core.tool_transport import guarded_socket as socket
+    from core.tool_transport import guarded_dns as _guarded_dns_censys
     target_ip = target
     if not re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', target):
         logger.add_log(tool_name, "PROCESSING", f"Resolving {target}")
         try:
-            target_ip = socket.gethostbyname(target)
+            target_ip = _guarded_dns_censys.resolver.gethostbyname(target)
             findings["resolved_ip"] = target_ip
             logger.add_log(tool_name, "SUCCESS", f"Resolved: {target} → {target_ip}")
         except Exception as e:

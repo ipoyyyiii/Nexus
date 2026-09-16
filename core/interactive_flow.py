@@ -492,6 +492,29 @@ def _run_approved_recon_action(
     }
     reasoning_response: Any = None
     reasoning_traces: List[Any] = []
+    mission = ReconOrchestrator(
+        session_store=session_store,
+        repository=structured_repository,
+    )
+
+    # Build the model-facing capability list from the same policy-aware plan
+    # that will execute the mission.  Previously the provider received every
+    # recon name, including raw-network/R2/provider capabilities that the
+    # active config had already disabled.  That made the model select an
+    # action the executor was guaranteed to skip.  Disabled capabilities stay
+    # visible in the mission ledger, but never enter the AI action contract.
+    policy_plan = mission.plan(target, session_id, approval_granted=False)
+    eligible_policy_rows = [
+        row for row in policy_plan
+        if str(row.get("status") or "") == "eligible"
+    ]
+    eligible_recon_names = [
+        str(row.get("public_name") or "")
+        for row in eligible_policy_rows
+        if str(row.get("public_name") or "").strip()
+    ]
+    eligible_recon_name_set = set(eligible_recon_names)
+
     # The AI may choose the recon lanes in the single autonomous execution
     # path. The typed recon boundary still validates every selected tool.
     if selected_tools is None:
@@ -521,7 +544,11 @@ def _run_approved_recon_action(
             try:
                 from core.recon_orchestrator import recon_tool_names
                 from core.reasoning_gateway import reasoning_gateway_limits
-                recon_names = recon_tool_names()
+                recon_names = eligible_recon_names
+                if not recon_names:
+                    raise RuntimeError(
+                        "AI recon selection has no policy-eligible capabilities"
+                    )
                 response = ReasoningGateway(
                     primary_model_id=primary,
                     fallback_model_ids=fallback_models,
@@ -537,8 +564,19 @@ def _run_approved_recon_action(
                         "prior_recon_available": False,
                     },
                     available_capabilities=[
-                        {"tool_name": name, "category": "recon", "risk": "read_only"}
-                        for name in recon_names
+                        {
+                            "tool_name": str(row.get("public_name") or ""),
+                            "category": str(row.get("lane") or "recon"),
+                            "risk": str(row.get("risk") or "read_only"),
+                            "side_effect_class": (
+                                "raw_network"
+                                if bool(row.get("raw_network"))
+                                else "read"
+                            ),
+                            "requires_approval": bool(row.get("approval_required")),
+                            "policy_status": "eligible",
+                        }
+                        for row in eligible_policy_rows
                     ],
                     session_id=session_id,
                     cycle_id=f"ai_recon_{job_id or session_id}",
@@ -566,7 +604,7 @@ def _run_approved_recon_action(
                         continue
                     if action.action_type not in {"observe", "run_read_only"}:
                         continue
-                    if action.tool_name in recon_names and action.tool_name not in selected_from_model:
+                    if action.tool_name in eligible_recon_name_set and action.tool_name not in selected_from_model:
                         selected_from_model.append(action.tool_name)
                 stop_value = raw.get("stop") or {}
                 stop_requested = bool(stop_value if isinstance(stop_value, bool) else stop_value.get("triggered", False) if isinstance(stop_value, dict) else False)
@@ -577,6 +615,10 @@ def _run_approved_recon_action(
                     "provider": str(raw.get("provider") or ""),
                     "cycle_id": str(raw.get("cycle_id") or ""),
                     "selected_tools": selected_from_model,
+                    "policy_eligible_tools": eligible_recon_names,
+                    "policy_filtered_tools": sorted(
+                        set(recon_tool_names()) - eligible_recon_name_set
+                    ),
                     "action_traces": [item.model_dump(mode="json") for item in traces],
                     "model_stop": stop_value,
                     "provider_success": bool(raw.get("success", True)),
@@ -609,10 +651,6 @@ def _run_approved_recon_action(
                 "deterministic fallback is disabled"
             )
 
-    mission = ReconOrchestrator(
-        session_store=session_store,
-        repository=structured_repository,
-    )
     result = mission.execute(
         target,
         session_id,
@@ -713,10 +751,16 @@ def run_phase1(job_id: str, session_id: str, target: str, goal: str,
                  recommended_tools: Optional[List[str]] = None,
                  planner_context: Optional[Dict[str, Any]] = None,
                  reasoning_model_id: str = "",
-                 reasoning_fallback_models: Optional[List[str]] = None) -> bool:
+                 reasoning_fallback_models: Optional[List[str]] = None) -> str:
     """
     Run Phase 1: Automated Data Gathering.
-    Returns True if completed successfully, False if cancelled.
+
+    Returns one explicit terminal status so the caller cannot confuse a phase
+    execution failure with operator cancellation.  A phase may complete with
+    usable evidence while one optional tool is incomplete; that is reported as
+    ``partial`` and is kept inspectable for the caller and acceptance gate.
+    ``failed`` remains reserved for a control-plane/provider failure that
+    prevents the phase from producing a trustworthy structured result.
     """
     from core.target_state import get_target_state
     
@@ -748,9 +792,11 @@ def run_phase1(job_id: str, session_id: str, target: str, goal: str,
     if phase_filter:
         phases = [phase for phase in phases if phase[0] in phase_filter]
     
+    degraded = False
+
     for phase_idx, (phase_name, agent, task, display_name) in enumerate(phases):
         if cancellation_store.is_cancelled(job_id):
-            return False
+            return "cancelled"
         
         update_job(job_id, status="running", message=f"Phase 1 - Data Gathering: {display_name}...")
         
@@ -830,17 +876,25 @@ def run_phase1(job_id: str, session_id: str, target: str, goal: str,
                     str(structured_result.get("status") or "").lower(),
                     str((structured_result.get("execution") or {}).get("status") or "").lower(),
                 ]
-                failed_statuses = {"failed", "failure", "error", "partial", "cancelled", "blocked"}
-                if any(status in failed_statuses for status in nested_statuses):
+                hard_failure_statuses = {"failed", "failure", "error", "blocked"}
+                if any(status in hard_failure_statuses for status in nested_statuses):
                     raise RuntimeError(
                         f"canonical phase {phase_name} returned non-success status: "
-                        f"{next(status for status in nested_statuses if status in failed_statuses)}"
+                        f"{next(status for status in nested_statuses if status in hard_failure_statuses)}"
                     )
+                if "cancelled" in nested_statuses:
+                    return "cancelled"
+                if "partial" in nested_statuses:
+                    # Partial is a data-plane outcome, not an application
+                    # crash. Preserve the structured result and let the next
+                    # phase make progress; the final acceptance evaluator will
+                    # decide whether the incomplete work is acceptable.
+                    degraded = True
             # A cancellation can arrive while the structured tool is in
             # flight. Re-check immediately after it returns so recon-only
             # cannot be finalized as done after the operator stopped the job.
             if cancellation_store.is_cancelled(job_id):
-                return False
+                return "cancelled"
             all_results[phase_name] = result_str
             # Recon-only already persists authoritative structured tool runs
             # and the knowledge graph.  Persisting the entire coordinator
@@ -879,6 +933,22 @@ def run_phase1(job_id: str, session_id: str, target: str, goal: str,
             workflow_phase = "RECON" if phase_name == "recon" else "VALIDATION"
             target_state.workflow.phase = workflow_phase
             target_state.workflow.record_event("phase_result", phase=workflow_phase, job_id=job_id)
+            if canonical_phase1:
+                try:
+                    structured_result = json.loads(str(result_str))
+                except Exception:
+                    structured_result = {}
+                phase_statuses = {
+                    str(structured_result.get("status") or "").lower(),
+                    str((structured_result.get("execution") or {}).get("status") or "").lower(),
+                }
+                if "partial" in phase_statuses:
+                    target_state.workflow.record_event(
+                        "phase_partial",
+                        phase=workflow_phase,
+                        job_id=job_id,
+                        reason="structured execution completed with recoverable gaps",
+                    )
             try:
                 from api import session_store
                 print(f"[PHASE1] {phase_name} state persistence begin", flush=True)
@@ -921,9 +991,14 @@ def run_phase1(job_id: str, session_id: str, target: str, goal: str,
                 update_job(job_id, status="waiting_continue", message=f"Phase 1 - {display_name} complete. Click 'Continue' to proceed.")
                 approved = continue_store.request_continue(job_id)
                 if not approved:
-                    return False
+                    return "cancelled"
     
-    return True
+    if any(
+        isinstance(value, str) and value.startswith("Error:")
+        for value in all_results.values()
+    ):
+        return "failed"
+    return "partial" if degraded else "succeeded"
 
 
 def run_phase2_interactive(job_id: str, session_id: str, target: str,

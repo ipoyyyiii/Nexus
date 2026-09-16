@@ -1,0 +1,37 @@
+{
+  "schema_version": "nexus.phase2.evidence-manifest.v1",
+  "packet_status": "TEMPLATE_NOT_EVIDENCE",
+  "generated_at": null,
+  "run_id": null,
+  "artifacts": [],
+  "required_artifact_classes": [
+    "run_summary",
+    "reasoning_traces",
+    "action_traces",
+    "tool_runs",
+    "adaptation_events",
+    "coverage_queue",
+    "candidate_findings",
+    "validation_runs",
+    "evidence_rows",
+    "report_artifact",
+    "environment_capture",
+    "command_capture"
+  ],
+  "redaction": {
+    "api_keys_removed": null,
+    "bearer_tokens_removed": null,
+    "cookies_removed": null,
+    "passwords_removed": null,
+    "private_data_reviewed": null
+  },
+  "gold_labels": {
+    "kept_out_of_nexus_runtime": true,
+    "included_in_this_packet": false,
+    "evaluator_reference": null
+  },
+  "integrity": {
+    "checksum_file": "checksums.sha256",
+    "manifest_self_hash_excluded": true
+  }
+}

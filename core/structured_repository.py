@@ -11,6 +11,7 @@ from core.detection_validation_repository import (
     ValidationStatusIntegrityError,
 )
 from core.detection_validation_v2 import validation_engine_v2
+from core.persistence_retry import execute_with_persistence_retry
 from core.redact import redact
 from core.structured_contract import CandidateFindingV1, ModelCallTraceV1, ObservationV1, ReportClaimV1, ReportNarrativeV1, SemanticComparisonV1, ToolResultV1
 from core.validation_engine import validation_engine
@@ -178,8 +179,35 @@ class StructuredRepository:
             row = {"session_id": session_id, "tool_run_id": result.tool_run_id, **candidate_payload}
             self.sb.table("candidate_findings").upsert(row, on_conflict="session_id,fingerprint").execute()
             self._require_durable_candidate(session_id, stored_id)
+            self._require_durable_observations(
+                session_id,
+                observation_ids,
+                candidate_id=stored_id,
+            )
             for observation_id in observation_ids:
-                self.sb.table("candidate_evidence").upsert({"candidate_id": stored_id, "observation_id": observation_id}).execute()
+                try:
+                    self.sb.table("candidate_evidence").upsert(
+                        {
+                            "candidate_id": stored_id,
+                            "observation_id": observation_id,
+                        }
+                    ).execute()
+                    self._require_durable_evidence_link(
+                        stored_id,
+                        observation_id,
+                    )
+                except ValidationPersistenceError:
+                    raise
+                except Exception as exc:
+                    raise ValidationPersistenceError(
+                        "Unable to persist candidate evidence link.",
+                        candidate_id=stored_id,
+                        details={
+                            "operation": "candidate_evidence_link",
+                            "observation_id": observation_id,
+                            "exception_type": type(exc).__name__,
+                        },
+                    ) from exc
 
         # V2 validation is authoritative for the runner path.  It is flushed
         # only after every candidate in this result is durable, so its FK can
@@ -328,6 +356,104 @@ class StructuredRepository:
                 details={"operation": "candidate_verify", "session_id": session_id},
             )
 
+    def _require_durable_observations(
+        self,
+        session_id: str,
+        observation_ids: list[str],
+        *,
+        candidate_id: str = "",
+    ) -> None:
+        """Verify every candidate evidence reference before creating links.
+
+        The database FK protects existence, but it does not by itself protect
+        the session boundary.  Checking the rows after observation writes and
+        before candidate_evidence writes makes a bad/foreign reference an
+        explicit persistence failure instead of leaving a candidate row that
+        can never be validated.
+        """
+        for observation_id in dict.fromkeys(
+            str(item).strip() for item in observation_ids if str(item).strip()
+        ):
+            try:
+                rows = (
+                    self.sb.table("observations")
+                    .select("observation_id,session_id")
+                    .eq("observation_id", observation_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+            except Exception as exc:
+                raise ValidationPersistenceError(
+                    "Unable to verify candidate evidence observation.",
+                    candidate_id=candidate_id,
+                    details={
+                        "operation": "candidate_observation_verify",
+                        "observation_id": observation_id,
+                        "exception_type": type(exc).__name__,
+                    },
+                ) from exc
+            if not rows:
+                raise ValidationPersistenceError(
+                    "Candidate evidence references an observation that is not durable.",
+                    candidate_id=candidate_id,
+                    details={
+                        "operation": "candidate_observation_verify",
+                        "observation_id": observation_id,
+                        "reason": "observation_not_persisted",
+                    },
+                )
+            owner_session = str(rows[0].get("session_id") or "")
+            if owner_session != str(session_id):
+                raise ValidationPersistenceError(
+                    "Candidate evidence observation belongs to a different session.",
+                    candidate_id=candidate_id,
+                    details={
+                        "operation": "candidate_observation_session_ownership",
+                        "observation_id": observation_id,
+                        "session_id": session_id,
+                        "owner_session_id": owner_session,
+                    },
+                )
+
+    def _require_durable_evidence_link(
+        self,
+        candidate_id: str,
+        observation_id: str,
+    ) -> None:
+        """Read back one candidate_evidence link before validation proceeds."""
+        try:
+            rows = (
+                self.sb.table("candidate_evidence")
+                .select("candidate_id,observation_id")
+                .eq("candidate_id", candidate_id)
+                .eq("observation_id", observation_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+        except Exception as exc:
+            raise ValidationPersistenceError(
+                "Unable to verify candidate evidence link.",
+                candidate_id=candidate_id,
+                details={
+                    "operation": "candidate_evidence_link_verify",
+                    "observation_id": observation_id,
+                    "exception_type": type(exc).__name__,
+                },
+            ) from exc
+        if not rows:
+            raise ValidationPersistenceError(
+                "Candidate evidence link was not durably confirmed.",
+                candidate_id=candidate_id,
+                details={
+                    "operation": "candidate_evidence_link_verify",
+                    "observation_id": observation_id,
+                },
+            )
+
     def _promote_candidate(self, session_id: str, candidate_id: str) -> None:
         try:
             (
@@ -406,7 +532,9 @@ class StructuredRepository:
                         .eq("candidate_id", decision.candidate_id)
                         .limit(1)
                     )
-                    rows = query.execute().data or []
+                    rows = execute_with_persistence_retry(
+                        lambda: query.execute()
+                    ).data or []
                     if not rows:
                         candidate_ready = False
                         break
@@ -455,7 +583,9 @@ class StructuredRepository:
                     .eq("candidate_id", decision.candidate_id)
                     .limit(1)
                 )
-                rows = query.execute().data or []
+                rows = execute_with_persistence_retry(
+                    lambda: query.execute()
+                ).data or []
                 if rows and session_id and str(rows[0].get("session_id") or "") != str(session_id):
                     raise ValidationPersistenceError(
                         "Validation candidate belongs to a different session.",
@@ -755,11 +885,14 @@ class StructuredRepository:
             budget_snapshot.setdefault("max_cycles_mode", "auto")
         cycle["budget_snapshot"] = budget_snapshot
         upsert("reasoning_cycles", cycle, on_conflict="cycle_id")
+        # max_cycles uses 0 as the "auto/unbounded" sentinel while the
+        # contract declares ge=1. The sentinel is a persistence convention,
+        # so exclude it from the readback check instead of failing it.
         self._verify_reasoning_row(
             "reasoning_cycles", "cycle_id", cycle.get("cycle_id"),
             expected={
                 key: cycle.get(key)
-                for key in ("session_id", "job_id", "status", "model_id", "action_budget", "max_cycles")
+                for key in ("session_id", "job_id", "status", "model_id", "action_budget")
                 if cycle.get(key) is not None
             },
         )

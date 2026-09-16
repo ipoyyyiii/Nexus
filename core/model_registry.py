@@ -1,6 +1,8 @@
 import os
 import re
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
+
+from core.tool_transport import provider_http_client
 from langchain_openai import ChatOpenAI
 from crewai import LLM
 
@@ -9,6 +11,32 @@ OPENROUTER_HEADERS = {
     "HTTP-Referer": "http://localhost:3000",
     "X-Title": "Nexus Pentest AI",
 }
+
+
+def _local_completion_limit() -> int:
+    """Return the configured local provider completion ceiling."""
+
+    # The current Kaggle/Colab provider validates max_tokens <= 2048. Keep
+    # that as the safe default while allowing a compatible provider to opt in
+    # explicitly through the environment.
+    raw = os.environ.get("NEXUS_LOCAL_LLM_MAX_COMPLETION_TOKENS", "2048")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 2048
+    return max(128, min(32_768, value))
+
+
+def _local_chat_options(timeout_seconds: Optional[float] = None) -> Dict[str, Any]:
+    """Return explicit local transport/completion options for ChatOpenAI."""
+
+    options: Dict[str, Any] = {
+        "http_client": provider_http_client(timeout_seconds),
+        "max_completion_tokens": _local_completion_limit(),
+    }
+    if timeout_seconds is not None:
+        options["timeout"] = max(1.0, float(timeout_seconds))
+    return options
 
 def _or(model_slug: str, temperature: float = 0.2) -> ChatOpenAI:
     """Helper bikin ChatOpenAI instance via OpenRouter."""
@@ -192,6 +220,171 @@ MODEL_REGISTRY = [
 ]
 
 
+# Phase 2 role routing is explicit.  Keeping this matrix in the model registry
+# gives the gateway one provider-neutral source for defaults while YAML/env
+# values can still override it per deployment.  ``refiner`` intentionally
+# inherits the vulnerability-planner route so a semantic repair cannot drift
+# to a different model family.
+REASONING_ROLE_MODEL_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "recon_selector": {
+        "primary": "qwen3-coder-free",
+        "fallbacks": ["glm-4.5-air-free", "tencent-hy3-free"],
+        "temperature": 0.0,
+    },
+    "vuln_planner": {
+        "primary": "deepseek-v4-pro",
+        "fallbacks": ["qwen-3.7-max", "qwen3-coder-free"],
+        "temperature": 0.2,
+    },
+    "executor_reasoning": {
+        "primary": "llama-3.3-70b-free",
+        "fallbacks": [],
+        "temperature": 0.0,
+    },
+    "validator_assist": {
+        "primary": "tencent-hy3-free",
+        "fallbacks": ["llama-3.3-70b-free"],
+        "temperature": 0.0,
+    },
+    "reporter": {
+        "primary": "mimo-v2.5-pro",
+        "fallbacks": ["nemotron-3-ultra-free"],
+        "temperature": 0.3,
+    },
+    "mentor": {
+        "primary": "minimax-m3",
+        "fallbacks": ["glm-4.5-air-free"],
+        "temperature": 0.3,
+    },
+    "refiner": {
+        "primary": "__inherit_vuln_planner__",
+        "fallbacks": ["__inherit_vuln_planner__"],
+        "temperature": 0.0,
+    },
+    "browser_operator": {
+        "primary": "qwen-3.7-max",
+        "fallbacks": ["gpt-5.5", "qwen3-coder-free"],
+        "temperature": 0.0,
+    },
+    # Helper roles never receive an executable capability surface.  They are
+    # kept in the routing matrix so mentor/reflection/summarisation traces are
+    # still attributable to an explicit model route instead of silently using
+    # the generic planner route.
+    "reflector": {
+        "primary": "__inherit_vuln_planner__",
+        "fallbacks": ["__inherit_vuln_planner__"],
+        "temperature": 0.2,
+    },
+    "summarizer": {
+        "primary": "mimo-v2.5-pro",
+        "fallbacks": ["nemotron-3-ultra-free"],
+        "temperature": 0.3,
+    },
+}
+
+REASONING_TEMPERATURES: Dict[str, float] = {
+    "reasoning": 0.0,
+    "mentor": 0.2,
+    "reflector": 0.2,
+    "summarizer": 0.3,
+    "planner_fallback": 0.0,
+}
+
+
+def _normalise_reasoning_role(role: Any) -> str:
+    value = str(role or "").strip().lower()
+    return value if value in REASONING_ROLE_MODEL_DEFAULTS else ""
+
+
+def _reasoning_role_config(role: str) -> Dict[str, Any]:
+    """Read the optional YAML role stanza without creating import cycles."""
+
+    try:
+        from core.config_loader import get_config
+
+        reasoning = get_config().get("reasoning", {}) or {}
+        roles = reasoning.get("roles", {}) or {}
+        value = roles.get(role, {}) if isinstance(roles, dict) else {}
+        return dict(value) if isinstance(value, dict) else {}
+    except Exception:
+        return {}
+
+
+def _csv_env(name: str) -> List[str]:
+    return [item.strip() for item in os.environ.get(name, "").split(",") if item.strip()]
+
+
+def resolve_reasoning_route(role: str) -> Dict[str, Any]:
+    """Resolve one role's model, fallbacks, and temperature deterministically."""
+
+    normalized = _normalise_reasoning_role(role)
+    if not normalized:
+        return {"role": "", "primary": "", "fallbacks": [], "temperature": REASONING_TEMPERATURES["reasoning"]}
+
+    if normalized in {"refiner", "reflector"}:
+        inherited = resolve_reasoning_route("vuln_planner")
+        base: Dict[str, Any] = {
+            "role": normalized,
+            "primary": inherited["primary"],
+            "fallbacks": list(inherited["fallbacks"]),
+            "temperature": 0.0 if normalized == "refiner" else 0.2,
+        }
+    else:
+        defaults = REASONING_ROLE_MODEL_DEFAULTS[normalized]
+        base = {
+            "role": normalized,
+            "primary": str(defaults.get("primary") or ""),
+            "fallbacks": list(defaults.get("fallbacks") or []),
+            "temperature": float(defaults.get("temperature", 0.0)),
+        }
+
+    config = _reasoning_role_config(normalized)
+    # Environment is the deployment override.  Empty values intentionally do
+    # not erase a safe YAML/default route.
+    env_suffix = normalized.upper()
+    env_primary = os.environ.get(f"NEXUS_REASONING_MODEL_ID_{env_suffix}", "").strip()
+    configured_primary = str(config.get("primary_model_id") or "").strip()
+    if env_primary:
+        base["primary"] = env_primary
+    elif configured_primary and configured_primary not in {"__inherit_vuln_planner__", "inherit"}:
+        base["primary"] = configured_primary
+
+    env_fallbacks = _csv_env(f"NEXUS_REASONING_FALLBACK_MODELS_{env_suffix}")
+    configured_fallbacks = config.get("fallback_model_ids")
+    if env_fallbacks:
+        base["fallbacks"] = env_fallbacks
+    elif isinstance(configured_fallbacks, (list, tuple)):
+        configured = [str(item).strip() for item in configured_fallbacks if str(item).strip()]
+        if configured and configured != ["__inherit_vuln_planner__"]:
+            base["fallbacks"] = configured
+
+    if normalized in {"refiner", "reflector"} and not env_primary and not configured_primary:
+        inherited = resolve_reasoning_route("vuln_planner")
+        base["primary"] = inherited["primary"]
+        base["fallbacks"] = list(inherited["fallbacks"])
+
+    global_primary = os.environ.get("NEXUS_REASONING_MODEL_ID", "").strip()
+    if not env_primary and not configured_primary and global_primary:
+        base["primary"] = global_primary
+    global_fallbacks = _csv_env("NEXUS_REASONING_FALLBACK_MODELS")
+    if not env_fallbacks and not configured_fallbacks and global_fallbacks:
+        base["fallbacks"] = global_fallbacks
+
+    try:
+        if config.get("temperature") is not None:
+            base["temperature"] = max(0.0, min(1.0, float(config["temperature"])))
+    except (TypeError, ValueError):
+        pass
+    unique = []
+    for item in [base["primary"], *base["fallbacks"]]:
+        value = str(item or "").strip()
+        if value and value not in unique and value not in {"__inherit_vuln_planner__", "inherit"}:
+            unique.append(value)
+    base["primary"] = unique[0] if unique else ""
+    base["fallbacks"] = unique[1:]
+    return base
+
+
 def _is_local_enabled() -> bool:
     return os.environ.get("NEXUS_LOCAL_LLM_ENABLED", "").lower() in ("1", "true", "yes", "on")
 
@@ -303,6 +496,26 @@ def _local_preference_id(model_id: Optional[str]) -> Optional[str]:
     return None
 
 
+def _unknown_local_model_slug(model_id: Optional[str]) -> Optional[str]:
+    """Return an explicit provider model ID that is not in our static registry.
+
+    Local OpenAI-compatible providers can expose a model ID that is only known
+    to the running notebook (for example a Qwen GGUF alias).  Treating that
+    ID as an unknown OpenRouter model silently routed live runs to OpenRouter.
+    If local routing is enabled, preserve the operator's explicit raw ID and
+    send it to the configured local endpoint.  Known Nexus/OpenRouter IDs are
+    deliberately excluded so an explicit remote selection keeps its meaning.
+    """
+    candidate = str(model_id or "").strip()
+    if not candidate or not _is_local_enabled() or not _local_base_url():
+        return None
+    if _local_preference_id(candidate):
+        return None
+    if any(item["id"] == candidate for item in MODEL_REGISTRY):
+        return None
+    return candidate
+
+
 def _find(model_id: str) -> Optional[dict]:
     exact = next((m for m in _all_models() if m["id"] == model_id), None)
     if exact:
@@ -313,19 +526,113 @@ def _find(model_id: str) -> Optional[dict]:
     return None
 
 
-def build_llm(preferred_model_id: Optional[str] = None):
+def _role_selected_model(preferred_model_id: Optional[str], role: str) -> tuple[str, Dict[str, Any]]:
+    """Return the explicit model or the resolved role primary."""
+
+    requested = str(preferred_model_id or "").strip()
+    route = resolve_reasoning_route(role) if role else {
+        "role": "", "primary": "", "fallbacks": [], "temperature": REASONING_TEMPERATURES["reasoning"],
+    }
+    if requested:
+        return requested, route
+    # An explicitly enabled local notebook is an operator-selected provider.
+    # It must win over a role's remote default even when an old OpenRouter key
+    # remains in the worker environment.  The role route is still returned for
+    # auditability and temperature/fallback metadata.
+    local_default = _default_local_model()
+    if local_default is not None:
+        return str(local_default["id"]), route
+    return str(route.get("primary") or ""), route
+
+
+def describe_model_routing(
+    preferred_model_id: Optional[str] = None,
+    context: Optional[dict] = None,
+    *,
+    role: str = "",
+) -> dict:
+    """Describe where a reasoning request would actually be routed.
+
+    Silent provider switches burned operator credit before: a local-intended
+    run fell through to OpenRouter when a local env var was missing from the
+    worker container. Callers log this at cycle 1 and fail fast when the
+    resolved provider is not the requested one.
+    """
+    normalized_role = _normalise_reasoning_role(role)
+    requested = str(preferred_model_id or "").strip()
+    if not requested and isinstance(context, dict):
+        requested = str(
+            context.get("model_id")
+            or (context.get("agent_models") or {}).get("analis")
+            or ""
+        ).strip()
+    role_route = resolve_reasoning_route(normalized_role) if normalized_role else {
+        "role": "", "primary": "", "fallbacks": [], "temperature": REASONING_TEMPERATURES["reasoning"],
+    }
+    role_model_id = str(role_route.get("primary") or "")
+    if not requested:
+        local_default = _default_local_model()
+        if local_default is not None:
+            requested = str(local_default["id"])
+        elif role_model_id:
+            requested = role_model_id
+    info = _find(requested) if requested else None
+    local_id = _local_preference_id(requested) if requested else None
+    raw_local = _unknown_local_model_slug(requested) if requested else None
+    local_ready = bool(_is_local_enabled() and _local_base_url())
+    if info is not None and str(info.get("id", "")).startswith("local-"):
+        resolved = "local"
+    elif info is not None and str(info.get("id", "")).startswith("tokenhub-"):
+        resolved = "tokenhub"
+    elif local_id or raw_local or (not requested and _default_local_model()):
+        resolved = "local" if local_ready else "unresolved_local_not_configured"
+    elif info is not None:
+        resolved = "openrouter"
+    elif requested:
+        resolved = "openrouter" if os.environ.get("OPENROUTER_API_KEY") else "unresolved_no_provider"
+    elif os.environ.get("OPENROUTER_API_KEY"):
+        resolved = "openrouter_default_fallback"
+    elif os.environ.get("TOKENHUB_API_KEY"):
+        resolved = "tokenhub_default_fallback"
+    else:
+        resolved = "unresolved_no_provider"
+    return {
+        "requested_model_id": requested,
+        "reasoning_role": normalized_role,
+        "role_model_id": role_model_id,
+        "resolved_model_id": requested,
+        "resolved_provider": resolved,
+        "fallback_chain": list(role_route.get("fallbacks") or []),
+        "temperature": float(role_route.get("temperature", REASONING_TEMPERATURES["reasoning"])),
+        "local_configured": local_ready,
+        "local_endpoint_configured": bool(_local_base_url()),
+        "openrouter_key_present": bool(os.environ.get("OPENROUTER_API_KEY")),
+    }
+
+
+def build_llm(
+    preferred_model_id: Optional[str] = None,
+    *,
+    role: str = "",
+):
     """
     Return CrewAI LLM instance with fallback chain.
 
     CrewAI's LLM class properly passes api_key & base_url ke litellm,
     solving the issue where ChatOpenAI's credentials were ignored.
     """
-    if not os.environ.get("OPENROUTER_API_KEY") and not _is_local_enabled():
+    selected_model_id, role_route = _role_selected_model(preferred_model_id, role)
+    if (
+        not os.environ.get("OPENROUTER_API_KEY")
+        and not _is_local_enabled()
+        and not os.environ.get("TOKENHUB_API_KEY")
+        and not role_route.get("primary")
+    ):
         raise RuntimeError("OPENROUTER_API_KEY / NEXUS_LOCAL_LLM_BASE_URL not set di .env.")
 
     # Direct local path - no fallback mixing.  Accept the raw provider model
     # ID as a backwards-compatible alias for the UI's local-* ID.
-    local_preference = _local_preference_id(preferred_model_id)
+    local_preference = _local_preference_id(selected_model_id)
     if local_preference:
         base_url = _local_base_url()
         if not base_url:
@@ -336,13 +643,24 @@ def build_llm(preferred_model_id: Optional[str] = None):
             model=slug,
             api_key=_local_api_key(),
             base_url=base_url,
-            temperature=0.2,
-            max_tokens=4096,
+            temperature=0.0,
+            max_tokens=_local_completion_limit(),
             # CrewAI forwards unknown keyword arguments into the provider
             # constructor. Passing a nested ``additional_params`` mapping
             # makes it leak into OpenAI's completion request as an unsupported
             # request field. ``default_headers`` is a provider-level option
             # and keeps the ngrok header out of the JSON payload.
+            default_headers={"ngrok-skip-browser-warning": "true"},
+        )
+
+    local_raw_preference = _unknown_local_model_slug(selected_model_id)
+    if local_raw_preference:
+        return LLM(
+            model=local_raw_preference,
+            api_key=_local_api_key(),
+            base_url=_local_base_url(),
+            temperature=0.0,
+            max_tokens=_local_completion_limit(),
             default_headers={"ngrok-skip-browser-warning": "true"},
         )
 
@@ -356,28 +674,35 @@ def build_llm(preferred_model_id: Optional[str] = None):
             model=default_local["slug"],
             api_key=_local_api_key(),
             base_url=_local_base_url(),
-            temperature=0.2,
-            max_tokens=4096,
+            temperature=0.0,
+            max_tokens=_local_completion_limit(),
             default_headers={"ngrok-skip-browser-warning": "true"},
         )
 
     ordered: List[dict] = []
 
     # 1. Model pilihan user
-    if preferred_model_id:
-        preferred = _find(preferred_model_id)
+    if selected_model_id:
+        preferred = _find(selected_model_id)
         if preferred:
             ordered.append(preferred)
 
-    # 2. Sisa paid
-    for m in MODEL_REGISTRY:
-        if m["tier"] == "paid" and m not in ordered:
-            ordered.append(m)
-
-    # 3. Free pool
-    for m in MODEL_REGISTRY:
-        if m["tier"] == "free" and m not in ordered:
-            ordered.append(m)
+    normalized_role = _normalise_reasoning_role(role)
+    if normalized_role:
+        # A role is an explicit routing boundary. Never silently append the
+        # unrelated global paid/free pool to a role's fallback chain.
+        for fallback_id in role_route.get("fallbacks") or []:
+            fallback = _find(str(fallback_id))
+            if fallback:
+                ordered.append(fallback)
+    else:
+        # Legacy, role-less callers retain the historical registry chain.
+        for m in MODEL_REGISTRY:
+            if m["tier"] == "paid" and m not in ordered:
+                ordered.append(m)
+        for m in MODEL_REGISTRY:
+            if m["tier"] == "free" and m not in ordered:
+                ordered.append(m)
 
     # Dedup
     seen, final_chain = set(), []
@@ -396,7 +721,7 @@ def build_llm(preferred_model_id: Optional[str] = None):
             model=final_chain[0]["slug"],
             api_key=os.getenv("TOKENHUB_API_KEY"),
             base_url=os.getenv("TOKENHUB_API_BASE"),
-            temperature=0.2,
+            temperature=float(role_route.get("temperature", 0.2)),
             max_tokens=4096,
         )
 
@@ -411,7 +736,7 @@ def build_llm(preferred_model_id: Optional[str] = None):
                 model=m["slug"],
                 api_key=os.environ.get("OPENROUTER_API_KEY"),
                 base_url="https://openrouter.ai/api/v1",
-                temperature=0.2,
+                temperature=float(role_route.get("temperature", 0.2)),
                 max_tokens=4096,
             )
         )
@@ -429,7 +754,7 @@ def build_llm(preferred_model_id: Optional[str] = None):
         model=primary.model,
         api_key=os.environ.get("OPENROUTER_API_KEY"),
         base_url="https://openrouter.ai/api/v1",
-        temperature=0.2,
+        temperature=float(role_route.get("temperature", 0.2)),
         max_tokens=4096,
         fallbacks=fallback_names[1:],
     )
@@ -439,6 +764,8 @@ def build_chat_llm(
     preferred_model_id: Optional[str] = None,
     *,
     timeout_seconds: Optional[float] = None,
+    temperature: Optional[float] = None,
+    role: str = "reasoning",
 ):
     """Return a chat model instance (OpenRouter, TokenHub, or Local).
 
@@ -446,12 +773,38 @@ def build_chat_llm(
     workflows use it so a slow remote/local provider cannot hold the browser
     event loop until the whole crawl expires.
     """
+    normalized_role = _normalise_reasoning_role(role)
+    role_route = resolve_reasoning_route(normalized_role) if normalized_role else {
+        "role": str(role or "").strip(),
+        "primary": "",
+        "fallbacks": [],
+        "temperature": REASONING_TEMPERATURES.get(str(role or "").strip(), 0.0),
+    }
+    selected_model_id = str(preferred_model_id or "").strip()
+    if not selected_model_id:
+        # An enabled local notebook is an operator-selected provider. Keep it
+        # ahead of the remote role default; the gateway still records the
+        # role route and never mixes local and remote fallback endpoints.
+        local_default = _default_local_model()
+        if local_default is not None:
+            selected_model_id = str(local_default["id"])
+        elif normalized_role and role_route.get("primary"):
+            selected_model_id = str(role_route["primary"])
+    try:
+        effective_temperature = (
+            float(temperature)
+            if temperature is not None
+            else float(role_route.get("temperature", 0.0))
+        )
+    except (TypeError, ValueError):
+        effective_temperature = float(role_route.get("temperature", 0.0))
+    effective_temperature = max(0.0, min(1.0, effective_temperature))
     timeout_kwargs = {}
     if timeout_seconds is not None:
         timeout_kwargs["timeout"] = max(1.0, float(timeout_seconds))
 
     # Local prefix takes priority - direct routing
-    local_preference = _local_preference_id(preferred_model_id)
+    local_preference = _local_preference_id(selected_model_id)
     if local_preference:
         base_url = _local_base_url()
         if not base_url:
@@ -468,11 +821,23 @@ def build_chat_llm(
             temperature=0.0,
             max_retries=0,
             default_headers={"ngrok-skip-browser-warning": "true"},
-            **timeout_kwargs,
+            **_local_chat_options(timeout_seconds),
+        )
+
+    local_raw_preference = _unknown_local_model_slug(selected_model_id)
+    if local_raw_preference:
+        return ChatOpenAI(
+            model=local_raw_preference,
+            api_key=_local_api_key(),
+            base_url=_local_base_url(),
+            temperature=0.0,
+            max_retries=0,
+            default_headers={"ngrok-skip-browser-warning": "true"},
+            **_local_chat_options(timeout_seconds),
         )
 
     default_local = _default_local_model()
-    if not preferred_model_id and default_local:
+    if not selected_model_id and default_local:
         return ChatOpenAI(
             model=default_local["slug"],
             api_key=_local_api_key(),
@@ -480,10 +845,10 @@ def build_chat_llm(
             temperature=0.0,
             max_retries=0,
             default_headers={"ngrok-skip-browser-warning": "true"},
-            **timeout_kwargs,
+            **_local_chat_options(timeout_seconds),
         )
 
-    selected = _find(preferred_model_id) if preferred_model_id else None
+    selected = _find(selected_model_id) if selected_model_id else None
     model = selected or next((item for item in _all_models() if item["tier"] in ("free", "local")), MODEL_REGISTRY[0])
 
     if model["id"].startswith("local-"):
@@ -497,7 +862,7 @@ def build_chat_llm(
             temperature=0.0,
             max_retries=0,
             default_headers={"ngrok-skip-browser-warning": "true"},
-            **timeout_kwargs,
+            **_local_chat_options(timeout_seconds),
         )
 
     if model["id"].startswith("tokenhub-"):
@@ -505,7 +870,7 @@ def build_chat_llm(
             model=model["slug"],
             api_key=os.environ.get("TOKENHUB_API_KEY"),
             base_url=os.environ.get("TOKENHUB_API_BASE"),
-            temperature=0.3,
+            temperature=effective_temperature,
             max_retries=0,
             **timeout_kwargs,
         )
@@ -523,7 +888,7 @@ def build_chat_llm(
                     temperature=0.0,
                     max_retries=0,
                     default_headers={"ngrok-skip-browser-warning": "true"},
-                    **timeout_kwargs,
+                    **_local_chat_options(timeout_seconds),
                 )
         raise RuntimeError("OPENROUTER_API_KEY not set in the backend environment.")
 
@@ -531,7 +896,7 @@ def build_chat_llm(
         model=model["slug"],
         api_key=os.environ.get("OPENROUTER_API_KEY"),
         base_url=OPENROUTER_BASE,
-        temperature=0.3,
+        temperature=effective_temperature,
         max_retries=0,
         default_headers=OPENROUTER_HEADERS,
         **timeout_kwargs,

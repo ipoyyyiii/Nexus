@@ -55,6 +55,46 @@ def _browser_context() -> object:
         return None
 
 
+def _browser_session_metrics(origin: str = "") -> tuple[dict, object]:
+    """Return an exact, names-only session directive for browser telemetry."""
+    from core.session_rules import attach_session_to_kwargs
+
+    context = _browser_context()
+    effective_origin = str(origin or getattr(context, "target_origin", "") or "")
+    raw = {
+        "session_id": getattr(context, "session_id", "") if context else "",
+        "identity_id": getattr(context, "identity_id", "") if context else "",
+        "auth_context_id": getattr(context, "auth_context_id", "") if context else "",
+    }
+    _, directive = attach_session_to_kwargs(_domain_of(effective_origin), raw)
+    projection = directive.to_dict()
+    metrics = {
+        "session": projection,
+        "session_action": directive.action,
+        "interaction_log": [{
+            "type": "session_attach",
+            "action": directive.action,
+            "domain": directive.domain,
+            "reason": directive.reason,
+            "session_id": directive.session_id,
+            "identity_id": directive.identity_id,
+            "auth_context_id": directive.auth_context_id,
+            "header_names": list(directive.header_names),
+            "cookie_names": list(directive.cookie_names),
+        }],
+    }
+    return metrics, directive
+
+
+def _stamp_browser_session_metrics(result: object, origin: str = "") -> object:
+    if not isinstance(result, ToolResultV1):
+        return result
+    metrics, _ = _browser_session_metrics(origin or result.target)
+    return result.model_copy(update={
+        "metrics": {**(result.metrics or {}), **metrics},
+    })
+
+
 def _tls_errors_ignored() -> bool:
     """Honor the central TLS policy; verification is enabled by default."""
     try:
@@ -63,6 +103,39 @@ def _tls_errors_ignored() -> bool:
         safety = get_setting("safety", {}) or {}
         return not bool(safety.get("tls_verify", True))
     except Exception:
+        return False
+
+
+def _browser_tls_errors_ignored(url: str = "") -> bool:
+    """Allow a lab-only self-signed certificate for one exact origin.
+
+    Playwright's ``ignore_https_errors`` is a browser-context setting rather
+    than a per-request setting.  Keep the global TLS policy strict, but make
+    an explicitly authorized local lab usable when it serves HTTPS with a
+    test certificate.  The authorization is origin-exact and never applies
+    to an external target or to a different port.
+    """
+    if _tls_errors_ignored():
+        return True
+
+    context = _browser_context()
+    if not context or not bool(getattr(context, "authorized_lab_mode", False)):
+        return False
+
+    effective_url = str(url or getattr(context, "target_origin", "") or "").strip()
+    authorized_origin = str(getattr(context, "authorized_lab_origin", "") or "").strip()
+    if not effective_url or not authorized_origin:
+        return False
+
+    try:
+        from core.safety_kernel import SafetyKernel
+
+        return (
+            urlsplit(effective_url).scheme.lower() == "https"
+            and SafetyKernel.origin(effective_url)
+            == SafetyKernel.origin(authorized_origin)
+        )
+    except (AttributeError, TypeError, ValueError):
         return False
 
 
@@ -86,20 +159,12 @@ def _require_browser_url(url: str) -> None:
         from core.safety_kernel import SafetyViolation
         raise SafetyViolation("missing_execution_context", "Browser request requires an active scoped execution context.")
     from core.execution_contract import ResourceBudgetV1
-    from core.safety_kernel import SafetyKernel
 
-    # Browser requests must receive the same exact local-lab authorization as
-    # guarded HTTP. Previously the browser route called ``require`` without
-    # ``allow_private``, so an allowlisted Docker lab could work for requests
-    # but fail for Playwright navigation/subresources with a misleading
-    # private-IP rejection.
-    allow_private = bool(
-        context.authorized_lab_mode
-        and context.authorized_lab_origin
-        and SafetyKernel.origin(str(url))
-        == str(context.authorized_lab_origin).rstrip("/").lower()
-    )
-
+    # Browser requests receive the same kernel enforcement as guarded HTTP.
+    # The kernel reads the explicit session scope rule itself and ignores
+    # any caller-provided allow_private flag (anti-SSRF). Do not pass one:
+    # private lab access flows from the session rule, never from the
+    # preapproval context carried here.
     context.safety_kernel.require(
         context.session_id,
         "browser_request",
@@ -111,7 +176,6 @@ def _require_browser_url(url: str) -> None:
         budget=context.budget or ResourceBudgetV1(),
         approved=context.approval_granted,
         mutation=False,
-        allow_private=allow_private,
     )
 
 
@@ -262,23 +326,40 @@ async def _new_page(browser, timeout_ms: int = 15000, origin: str = ""):
             "Chrome/124.0.0.0 Safari/537.36"
         ),
         "viewport": {"width": 1280, "height": 800},
-        "ignore_https_errors": _tls_errors_ignored(),
+        "ignore_https_errors": _browser_tls_errors_ignored(origin),
     }
 
     # Each browser context is bound to the active identity. Never reuse a
-    # shared browser context across identities.
+    # shared browser context across identities. A normal browser operation
+    # must not silently continue with an anonymous context when the caller
+    # selected an expired or ambiguous session.
+    _session_metrics, directive = _browser_session_metrics(origin)
+    browser_context = _browser_context()
+    bootstrap_login = "login" in str(getattr(browser_context, "tool_name", "")).lower()
+    if getattr(directive, "action", "") in {"block_expired", "require_refresh"} and not bootstrap_login:
+        from core.safety_kernel import SafetyViolation
+
+        raise SafetyViolation(
+            "session_expired" if directive.action == "block_expired" else "session_refresh_required",
+            directive.reason or "The selected browser session context is not usable.",
+        )
     try:
         from core.auth_store import auth_store
-        from core.identity_context import get_execution_context
-        context = get_execution_context()
+        context = browser_context
         domain = _domain_of(origin or (context.target_origin if context else ""))
         auth_session = auth_store.get_session(
             domain,
             session_id=context.session_id if context else "",
             identity_id=context.identity_id if context else "",
+            auth_context_id=context.auth_context_id if context else "",
         ) if domain else None
-        if context and context.auth_context_id and auth_session and auth_session.auth_context_id not in {"", context.auth_context_id}:
-            auth_session = None
+        if directive.action == "attach" and not auth_session and not bootstrap_login:
+            from core.safety_kernel import SafetyViolation
+
+            raise SafetyViolation(
+                "session_context_unavailable",
+                "The exact identity/auth context has no available browser session.",
+            )
         if auth_session:
             if auth_session.storage_state:
                 context_args["storage_state"] = auth_session.storage_state
@@ -293,7 +374,11 @@ async def _new_page(browser, timeout_ms: int = 15000, origin: str = ""):
             if auth_session.headers:
                 context_args["extra_http_headers"] = auth_session.headers
     except Exception:
-        pass
+        # Do not convert an explicit session failure into anonymous browser
+        # traffic. Login bootstrap is the deliberate exception because that
+        # tool creates a new context instead of consuming an existing one.
+        if directive.action in {"attach", "block_expired", "require_refresh"} and not bootstrap_login:
+            raise
     
     if proxy_server:
         context_args["proxy"] = {"server": proxy_server}
@@ -416,7 +501,12 @@ def _run_async(coro, timeout_seconds=None):
 
     async def managed():
         try:
-            return await coro
+            result = await coro
+            context = _browser_context()
+            return _stamp_browser_session_metrics(
+                result,
+                getattr(context, "target_origin", "") if context else "",
+            )
         finally:
             await _close_browser_for_current_loop()
 
@@ -593,6 +683,7 @@ def _logger():
 
 def _browser_cancelled_result(tool_name: str, url: str) -> ToolResultV1:
     """Return a typed cancellation result instead of legacy plain text."""
+    session_metrics, _ = _browser_session_metrics(url)
     return ToolResultV1(
         tool_name=tool_name,
         category="recon",
@@ -604,7 +695,7 @@ def _browser_cancelled_result(tool_name: str, url: str) -> ToolResultV1:
             message="Browser operation was cancelled by the active job.",
             retryable=True,
         )],
-        metrics={"termination_reason": "cancelled"},
+        metrics={"termination_reason": "cancelled", **session_metrics},
     )
 
 
@@ -1844,7 +1935,7 @@ def browser_network_modifier(url: str, modify_headers: str = "") -> str:
         # Create context with extra headers
         context_args = {
             "extra_http_headers": custom_headers,
-            "ignore_https_errors": _tls_errors_ignored(),
+            "ignore_https_errors": _browser_tls_errors_ignored(url),
         }
 
         _require_browser_url(url)

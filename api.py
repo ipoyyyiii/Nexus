@@ -102,6 +102,13 @@ from core.recon_orchestrator import ReconOrchestrator
 from core.identity_workflow_matrix import identity_workflow_matrix
 from core.config_loader import get_setting, get_config, merged_config_snapshot
 from core.execution_contract import ExecutionJobV1, ResourceBudgetV1, stable_digest
+from core.execution_contract import ExecutionEventV1
+from core.phase1_acceptance import evaluate_phase1_acceptance
+from core.coverage_work_queue import CoverageWorkQueue
+from core.execution_outcome import (
+    ToolOutcome as ReducedToolOutcome,
+    reduce_execution_outcome,
+)
 from core.production_contract import (
     ArtifactSweepV1, CutoverDecisionV1, OperatorIncidentV1,
     ProductionReadinessV1, ReadinessCheckV1, RecoveryVerificationV1,
@@ -1352,12 +1359,844 @@ def _phase_execution_trace(output: str, phase: str) -> Dict[str, Any]:
     }
 
 
-def _ingest_phase_result(session_id: str, target: str, phase: str, output: str, run_id: str):
+def _projection_ids(value: Any) -> List[str]:
+    """Normalize a persisted reference list without inventing identifiers."""
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    result: List[str] = []
+    for item in value:
+        if isinstance(item, (str, int)) and str(item).strip():
+            result.append(str(item).strip())
+    return list(dict.fromkeys(result))
+
+
+def _projection_error(table: str, exc: Exception, code: str = "projection_query_failed") -> Dict[str, Any]:
+    """Return a bounded read-side error instead of hiding a missing table/FK."""
+    return {
+        "code": code,
+        "table": str(table),
+        "error_type": type(exc).__name__,
+        "message": redact(str(exc))[:500],
+    }
+
+
+def _projection_rows(
+    db: Any,
+    table: str,
+    *,
+    session_id: Optional[str] = None,
+    session_field: Optional[str] = "session_id",
+    filters: Optional[Dict[str, Any]] = None,
+    in_filters: Optional[Dict[str, List[str]]] = None,
+    limit: int = 500,
+    order_field: Optional[str] = "created_at",
+    descending: bool = True,
+) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Read one durable table while preserving a typed partial result."""
+    try:
+        query = db.table(table).select("*")
+        if session_id and session_field:
+            query = query.eq(session_field, session_id)
+        for key, value in (filters or {}).items():
+            query = query.eq(key, value)
+        for key, values in (in_filters or {}).items():
+            if values:
+                query = query.in_(key, values)
+        if order_field:
+            query = query.order(order_field, desc=descending)
+        query = query.limit(max(1, min(int(limit), 2000)))
+        rows = query.execute().data or []
+        return [dict(row) for row in rows if isinstance(row, dict)], None
+    except Exception as exc:
+        return [], _projection_error(table, exc)
+
+
+def _projection_sort(rows: List[Dict[str, Any]], *fields: str) -> List[Dict[str, Any]]:
+    """Make response ordering deterministic even when a fake/legacy DB omits order."""
+    names = fields or ("created_at",)
+    return sorted(
+        rows,
+        key=lambda row: tuple(str(row.get(field) or "") for field in names),
+    )
+
+
+def _project_candidate_rows(
+    candidates: List[Dict[str, Any]],
+    *,
+    db: Any,
+    session_id: Optional[str] = None,
+    limit: int = 500,
+) -> tuple[List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
+    """Project candidates with relational evidence/validation state.
+
+    ``candidate_findings.metadata`` is legacy compatibility data.  The
+    response is derived from the normalized candidate_evidence, observations,
+    validation_runs, validation_checks, and validation_traces_v2 tables, then
+    exposes the resulting IDs at the top level.  A stale status flag is never
+    treated as proof of validation.
+    """
+    raw_candidates = [dict(row) for row in candidates if isinstance(row, dict)]
+    candidate_ids = [
+        str(row.get("candidate_id") or "")
+        for row in raw_candidates
+        if str(row.get("candidate_id") or "")
+    ]
+    candidate_ids = list(dict.fromkeys(candidate_ids))
+    query_errors: List[Dict[str, Any]] = []
+
+    links: List[Dict[str, Any]] = []
+    if candidate_ids:
+        links, error = _projection_rows(
+            db,
+            "candidate_evidence",
+            in_filters={"candidate_id": candidate_ids},
+            limit=limit * 10,
+            order_field=None,
+        )
+        if error:
+            query_errors.append(error)
+
+    observations, error = _projection_rows(
+        db,
+        "observations",
+        session_id=session_id,
+        limit=limit * 10,
+    )
+    if error:
+        query_errors.append(error)
+    observation_by_id = {
+        str(row.get("observation_id") or ""): row
+        for row in observations
+        if str(row.get("observation_id") or "")
+    }
+
+    validation_rows: List[Dict[str, Any]] = []
+    if candidate_ids:
+        validation_rows, error = _projection_rows(
+            db,
+            "validation_runs",
+            in_filters={"candidate_id": candidate_ids},
+            limit=limit * 10,
+        )
+        if error:
+            query_errors.append(error)
+
+    validation_run_ids = [
+        str(row.get("validation_run_id") or "")
+        for row in validation_rows
+        if str(row.get("validation_run_id") or "")
+    ]
+    validation_run_ids = list(dict.fromkeys(validation_run_ids))
+    validation_checks: List[Dict[str, Any]] = []
+    if validation_run_ids:
+        validation_checks, error = _projection_rows(
+            db,
+            "validation_checks",
+            in_filters={"validation_run_id": validation_run_ids},
+            limit=limit * 20,
+            order_field=None,
+        )
+        if error:
+            query_errors.append(error)
+
+    validation_traces: List[Dict[str, Any]] = []
+    if candidate_ids:
+        validation_traces, error = _projection_rows(
+            db,
+            "validation_traces_v2",
+            in_filters={"candidate_id": candidate_ids},
+            limit=limit * 10,
+        )
+        if error:
+            query_errors.append(error)
+
+    links_by_candidate: Dict[str, List[str]] = {}
+    for link in links:
+        candidate_id = str(link.get("candidate_id") or "")
+        observation_id = str(link.get("observation_id") or "")
+        if candidate_id and observation_id:
+            links_by_candidate.setdefault(candidate_id, []).append(observation_id)
+    for candidate_id in links_by_candidate:
+        links_by_candidate[candidate_id] = list(dict.fromkeys(links_by_candidate[candidate_id]))
+
+    validations_by_candidate: Dict[str, List[Dict[str, Any]]] = {}
+    for row in _projection_sort(validation_rows, "created_at", "validation_run_id"):
+        validations_by_candidate.setdefault(str(row.get("candidate_id") or ""), []).append(row)
+    checks_by_run: Dict[str, List[Dict[str, Any]]] = {}
+    for row in validation_checks:
+        validation_run_id = str(row.get("validation_run_id") or "")
+        if validation_run_id:
+            checks_by_run.setdefault(validation_run_id, []).append(row)
+    traces_by_candidate: Dict[str, List[Dict[str, Any]]] = {}
+    for row in _projection_sort(validation_traces, "created_at", "trace_id"):
+        traces_by_candidate.setdefault(str(row.get("candidate_id") or ""), []).append(row)
+
+    projected: List[Dict[str, Any]] = []
+    candidate_integrity_errors: List[Dict[str, Any]] = []
+    validation_run_id_set = set(validation_run_ids)
+    for raw in raw_candidates:
+        candidate_id = str(raw.get("candidate_id") or "")
+        metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+        raw_evidence_ids = _projection_ids(raw.get("evidence_ids"))
+        raw_evidence_ids.extend(_projection_ids(raw.get("observation_ids")))
+        raw_evidence_ids.extend(_projection_ids(metadata.get("evidence_ids")))
+        raw_evidence_ids.extend(_projection_ids(metadata.get("observation_ids")))
+        linked_evidence_ids = links_by_candidate.get(candidate_id, [])
+        evidence_ids = list(dict.fromkeys(raw_evidence_ids + linked_evidence_ids))
+
+        rows = validations_by_candidate.get(candidate_id, [])
+        traces = traces_by_candidate.get(candidate_id, [])
+        checks_by_candidate = {
+            str(row.get("validation_run_id") or ""): checks_by_run.get(str(row.get("validation_run_id") or ""), [])
+            for row in rows
+            if str(row.get("validation_run_id") or "")
+        }
+
+        candidate_errors: List[Dict[str, Any]] = []
+        missing_observations = [
+            evidence_id for evidence_id in evidence_ids
+            if evidence_id not in observation_by_id
+        ]
+        if missing_observations:
+            candidate_errors.append({
+                "code": "missing_evidence_reference",
+                "candidate_id": candidate_id,
+                "evidence_ids": missing_observations[:50],
+            })
+        unlinked_claims = [
+            evidence_id for evidence_id in raw_evidence_ids
+            if evidence_id not in linked_evidence_ids
+        ]
+        if unlinked_claims:
+            candidate_errors.append({
+                "code": "candidate_evidence_link_missing",
+                "candidate_id": candidate_id,
+                "evidence_ids": unlinked_claims[:50],
+            })
+
+        canonical_trace_ids: List[str] = []
+        canonical_run_ids: List[str] = []
+        for trace in traces:
+            trace_run_id = str(trace.get("validation_run_id") or "")
+            trace_checks = trace.get("checks") if isinstance(trace.get("checks"), list) else []
+            trace_checks_ok = bool(trace_checks) and all(
+                isinstance(item, dict) and item.get("passed") is True
+                for item in trace_checks
+            )
+            run = next(
+                (
+                    item for item in rows
+                    if str(item.get("validation_run_id") or "") == trace_run_id
+                    and str(item.get("candidate_id") or "") == candidate_id
+                    and item.get("decision") == "validated"
+                ),
+                None,
+            )
+            run_checks = checks_by_run.get(trace_run_id, [])
+            run_checks_ok = bool(run_checks) and all(item.get("passed") is True for item in run_checks)
+            if (
+                trace.get("decision") == "validated"
+                and trace_run_id
+                and run is not None
+                and trace_checks_ok
+                and run_checks_ok
+            ):
+                canonical_trace_ids.append(str(trace.get("trace_id") or ""))
+                canonical_run_ids.append(trace_run_id)
+
+        claimed_validation_run_id = str(
+            raw.get("validation_run_id")
+            or metadata.get("validation_run_id")
+            or ""
+        ).strip()
+        if claimed_validation_run_id and claimed_validation_run_id not in validation_run_id_set:
+            candidate_errors.append({
+                "code": "validation_run_missing",
+                "candidate_id": candidate_id,
+                "validation_run_id": claimed_validation_run_id,
+            })
+        validation_id = (
+            claimed_validation_run_id
+            or (canonical_run_ids[0] if canonical_run_ids else "")
+            or (str(rows[0].get("validation_run_id") or "") if rows else "")
+        )
+
+        status = str(raw.get("status") or "")
+        requires_validation = status in {"validated", "validated_override"}
+        canonical_success = bool(canonical_run_ids)
+        if requires_validation and not evidence_ids:
+            candidate_errors.append({
+                "code": "validated_candidate_missing_evidence",
+                "candidate_id": candidate_id,
+            })
+        if status == "validated" and not canonical_success:
+            candidate_errors.append({
+                "code": "validated_candidate_missing_canonical_validation",
+                "candidate_id": candidate_id,
+                "validation_run_id": validation_id,
+            })
+        if status == "validated_override" and not rows:
+            candidate_errors.append({
+                "code": "validated_override_missing_review_record",
+                "candidate_id": candidate_id,
+            })
+
+        integrity_status = "ok" if not candidate_errors else ("error" if requires_validation else "partial")
+        effective_status = status
+        if status == "validated" and not canonical_success:
+            effective_status = "integrity_error"
+
+        row = dict(raw)
+        # These are derived canonical fields.  They intentionally live next
+        # to the legacy metadata instead of being hidden inside it.
+        row["evidence_ids"] = evidence_ids
+        row["validation_run_id"] = validation_id or None
+        row["effective_status"] = effective_status
+        row["integrity"] = {
+            "status": integrity_status,
+            "errors": candidate_errors,
+            "linked_evidence_ids": linked_evidence_ids,
+            "missing_evidence_ids": missing_observations,
+            "canonical_validation": canonical_success,
+            "canonical_validation_trace_ids": canonical_trace_ids,
+        }
+        row["validation_summary"] = {
+            "validation_run_id": validation_id or None,
+            "row_count": len(rows),
+            "latest_decision": str(rows[0].get("decision") or "") if rows else "",
+            "canonical": canonical_success,
+            "canonical_trace_ids": canonical_trace_ids,
+        }
+        projected.append(row)
+        candidate_integrity_errors.extend(candidate_errors)
+
+    all_errors = query_errors + candidate_integrity_errors
+    projection = {
+        "status": "ok" if not all_errors else "partial",
+        "query_errors": query_errors,
+        "integrity_errors": all_errors,
+        "candidate_count": len(projected),
+    }
+    details = {
+        "observations": observations,
+        "candidate_evidence": links,
+        "validation_runs": _projection_sort(validation_rows, "created_at", "validation_run_id"),
+        "validation_checks": validation_checks,
+        "validation_traces": validation_traces,
+        "checks_by_run": checks_by_run,
+    }
+    return projected, projection, details
+
+
+def _durable_execution_trace(session_id: str) -> Dict[str, Any]:
+    """Build one session-scoped view over every durable execution ledger."""
+    db = getattr(structured_repository, "sb", None) or supabase
+    query_errors: List[Dict[str, Any]] = []
+
+    table_specs = {
+        "reasoning_cycles": 1000,
+        "reasoning_hypotheses": 2000,
+        "reasoning_actions": 2000,
+        "reasoning_decisions": 1000,
+        "reasoning_evidence_gaps": 2000,
+        "reasoning_stop_conditions": 2000,
+        "model_action_traces": 2000,
+        "reasoning_model_calls": 2000,
+        "reasoning_branches": 2000,
+        "reasoning_branch_transitions": 2000,
+        "reasoning_adaptations": 2000,
+        "workflow_events": 2000,
+    }
+    durable: Dict[str, List[Dict[str, Any]]] = {}
+    for table, limit in table_specs.items():
+        rows, error = _projection_rows(db, table, session_id=session_id, limit=limit)
+        durable[table] = rows
+        if error:
+            query_errors.append(error)
+
+    try:
+        tool_runs = [dict(row) for row in structured_repository.list_runs(session_id, 500) if isinstance(row, dict)]
+    except Exception as exc:
+        tool_runs, error = _projection_rows(db, "tool_runs", session_id=session_id, limit=500)
+        query_errors.append(_projection_error("tool_runs", exc, "repository_read_failed"))
+        if error:
+            query_errors.append(error)
+
+    try:
+        raw_candidates = [
+            dict(row)
+            for row in structured_repository.list_candidates(session_id, limit=500)
+            if isinstance(row, dict)
+        ]
+    except Exception as exc:
+        raw_candidates = []
+        query_errors.append(_projection_error("candidate_findings", exc, "repository_read_failed"))
+
+    candidates, candidate_projection, candidate_details = _project_candidate_rows(
+        raw_candidates,
+        db=db,
+        session_id=session_id,
+    )
+    query_errors.extend(candidate_projection.get("query_errors") or [])
+
+    phase_traces: List[Dict[str, Any]] = []
+    for row in tool_runs:
+        if str(row.get("category") or "") != "phase_narrative":
+            continue
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        trace = metrics.get("autonomous_trace")
+        if isinstance(trace, dict) and trace.get("trace_version"):
+            phase_traces.append({
+                "tool_run_id": row.get("tool_run_id", ""),
+                "tool_name": row.get("tool_name", ""),
+                **trace,
+            })
+
+    actions = _projection_sort(durable.get("reasoning_actions", []), "created_at", "action_id")
+    dispatch_outcomes: List[Dict[str, Any]] = []
+    dispatch_errors: List[Dict[str, Any]] = []
+    for action in actions:
+        metadata = action.get("metadata") if isinstance(action.get("metadata"), dict) else {}
+        outcome = metadata.get("dispatch_outcome")
+        if isinstance(outcome, dict):
+            dispatch_outcomes.append({
+                "action_id": action.get("action_id", ""),
+                "tool_name": action.get("tool_name", ""),
+                "status": action.get("status", ""),
+                "outcome": outcome,
+            })
+        elif metadata.get("ai_dispatch_expected"):
+            dispatch_errors.append({
+                "code": "dispatch_outcome_missing",
+                "action_id": action.get("action_id", ""),
+                "tool_name": action.get("tool_name", ""),
+            })
+
+    candidate_ids = {str(row.get("candidate_id") or "") for row in raw_candidates}
+    run_ids = {str(row.get("validation_run_id") or "") for row in candidate_details["validation_runs"]}
+    orphan_validation_runs = [
+        row for row in candidate_details["validation_runs"]
+        if str(row.get("candidate_id") or "") not in candidate_ids
+    ]
+    orphan_validation_checks = [
+        row for row in candidate_details["validation_checks"]
+        if str(row.get("validation_run_id") or "") not in run_ids
+    ]
+    reference_errors: List[Dict[str, Any]] = []
+    if orphan_validation_runs:
+        reference_errors.append({
+            "code": "orphan_validation_run",
+            "count": len(orphan_validation_runs),
+            "validation_run_ids": [item.get("validation_run_id") for item in orphan_validation_runs[:50]],
+        })
+    if orphan_validation_checks:
+        reference_errors.append({
+            "code": "orphan_validation_check",
+            "count": len(orphan_validation_checks),
+            "validation_run_ids": [item.get("validation_run_id") for item in orphan_validation_checks[:50]],
+        })
+
+    integrity_errors = query_errors + candidate_projection.get("integrity_errors", []) + dispatch_errors + reference_errors
+    cycle_rows = _projection_sort(durable.get("reasoning_cycles", []), "cycle_number", "created_at", "cycle_id")
+    model_calls = _projection_sort(durable.get("reasoning_model_calls", []), "created_at", "call_id")
+    model_traces = _projection_sort(durable.get("model_action_traces", []), "created_at", "trace_id")
+    observations = candidate_details["observations"]
+    evidence_references = candidate_details["candidate_evidence"]
+    acceptance_events = [
+        row for row in durable.get("workflow_events", [])
+        if str(row.get("event_type") or "") == "phase1_acceptance_evaluated"
+    ]
+
+    status_counts: Dict[str, int] = {}
+    for action in actions:
+        status = str(action.get("status") or "unknown")
+        status_counts[status] = status_counts.get(status, 0) + 1
+
+    counts = {
+        "reasoning_cycles": len(cycle_rows),
+        "reasoning_model_calls": len(model_calls),
+        "model_action_traces": len(model_traces),
+        "reasoning_actions": len(actions),
+        "dispatch_outcomes": len(dispatch_outcomes),
+        "tool_runs": len(tool_runs),
+        "candidates": len(candidates),
+        "validation_runs": len(candidate_details["validation_runs"]),
+        "validation_checks": len(candidate_details["validation_checks"]),
+        "validation_traces": len(candidate_details["validation_traces"]),
+        "observations": len(observations),
+        "candidate_evidence_links": len(evidence_references),
+    }
+    return {
+        "session_id": session_id,
+        # Keep the original version for clients that only understand 1.0;
+        # projection_version identifies the richer durable read model.
+        "trace_version": "1.0",
+        "projection_version": "2.0",
+        "phases": phase_traces,
+        "cycles": cycle_rows,
+        "reasoning_cycles": cycle_rows,
+        "hypotheses": durable.get("reasoning_hypotheses", []),
+        "actions": actions,
+        "reasoning_actions": actions,
+        "decisions": durable.get("reasoning_decisions", []),
+        "evidence_gaps": durable.get("reasoning_evidence_gaps", []),
+        "stop_conditions": durable.get("reasoning_stop_conditions", []),
+        "model_calls": model_calls,
+        "reasoning_model_calls": model_calls,
+        "model_action_traces": model_traces,
+        "dispatch_outcomes": dispatch_outcomes,
+        "tool_runs": tool_runs,
+        "candidates": candidates,
+        "validation_runs": candidate_details["validation_runs"],
+        "validations": candidate_details["validation_runs"],
+        "validation_checks": candidate_details["validation_checks"],
+        "validation_traces": candidate_details["validation_traces"],
+        "observations": observations,
+        "candidate_evidence": evidence_references,
+        "evidence_references": evidence_references,
+        "branches": durable.get("reasoning_branches", []),
+        "branch_transitions": durable.get("reasoning_branch_transitions", []),
+        "adaptations": durable.get("reasoning_adaptations", []),
+        "phase1_acceptance_events": acceptance_events,
+        "counts": counts,
+        "cycle_count": counts["reasoning_cycles"] or sum(int(item.get("cycle_count") or 0) for item in phase_traces),
+        "action_count": counts["reasoning_actions"] or sum(int(item.get("action_count") or 0) for item in phase_traces),
+        "blocked_action_count": sum(
+            1 for item in actions if str(item.get("status") or "") in {"blocked", "rejected"}
+        ) + sum(int(item.get("blocked_action_count") or 0) for item in phase_traces),
+        "status_counts": dict(sorted(status_counts.items())),
+        "integrity": {
+            "status": "complete" if not integrity_errors else "partial",
+            "errors": integrity_errors,
+            "query_errors": query_errors,
+            "candidate_projection": candidate_projection,
+        },
+    }
+
+
+def _structured_phase_payload(value: Any) -> Dict[str, Any]:
+    """Decode a canonical phase result without treating narrative as proof."""
+    if isinstance(value, dict):
+        return dict(value)
+    try:
+        parsed = json.loads(str(value or ""))
+    except (TypeError, ValueError):
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def _coverage_queue_projection(
+    session_id: str,
+    target: str,
+    all_results: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the final target-scoped coverage queue for acceptance.
+
+    The queue is intentionally reconstructed from the last canonical result
+    (or the persisted TargetState after a process restart).  It is never
+    inferred from the number of tool calls: a successful root probe does not
+    account for every endpoint discovered during recon.
+    """
+    queue_payload: Optional[Dict[str, Any]] = None
+    for value in (all_results or {}).values():
+        payload = _structured_phase_payload(value)
+        candidate = payload.get("coverage_queue") or payload.get("coverage_work_queue")
+        if isinstance(candidate, dict):
+            queue_payload = dict(candidate)
+
+    items: List[Dict[str, Any]] = []
+    if queue_payload:
+        items = [dict(item) for item in (queue_payload.get("items") or []) if isinstance(item, dict)]
+
+    # A phase result can be compacted before the final queue rows are returned.
+    # TargetState is the durable fallback, not a second source of truth.
+    if not items:
+        try:
+            state = session_store.load_state(session_id)
+            items = [dict(item) for item in (getattr(state, "coverage_work_items", []) or []) if isinstance(item, dict)]
+        except Exception:
+            items = []
+
+    if not items and queue_payload is None:
+        return None
+
+    queue = CoverageWorkQueue(target, items)
+    summary = queue.summary()
+    if queue_payload:
+        # Preserve explicit reconciliation diagnostics emitted by the loop,
+        # while recomputing counters from the final item projection.
+        for key in ("queue_digest", "unaccounted_items", "unresolved_items"):
+            if key in queue_payload:
+                summary[key] = queue_payload[key]
+    unresolved_items = [
+        item for item in queue.to_dicts()
+        if str(item.get("status") or "") in {
+            "queued", "requeue", "inconclusive", "in_progress", "failed", "blocked",
+        }
+    ]
+    # ``unresolved`` is the full non-complete debt view.  ``unaccounted`` is
+    # narrower: it counts only work that has not yet reached an execution
+    # outcome. Failed/blocked items remain acceptance-visible debt, but they
+    # are accounted for and must not inflate the unaccounted denominator.
+    unaccounted_items = [
+        item for item in queue.to_dicts()
+        if str(item.get("status") or "") in {
+            "queued", "requeue", "inconclusive", "in_progress",
+        }
+    ]
+    summary["unaccounted_items"] = len(unaccounted_items)
+    summary["unaccounted"] = len(unaccounted_items)
+    summary["accounted"] = max(0, summary.get("total", 0) - len(unaccounted_items))
+    return {
+        "summary": summary,
+        "items": queue.to_dicts(),
+        "unresolved_items": unresolved_items,
+        "unaccounted_items": len(unaccounted_items),
+        "queue_digest": stable_digest(queue.to_dicts(), 64),
+    }
+
+
+def _phase1_acceptance_inputs(
+    *,
+    session_id: str,
+    target: str,
+    all_results: Dict[str, Any],
+    report_payload: Optional[Dict[str, Any]],
+    execution_repository: Any = None,
+    worker_capabilities: tuple[str, ...] = (),
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build and evaluate the live 1F gate from durable evidence only."""
+    trace = _durable_execution_trace(session_id)
+    tool_runs = [row for row in trace.get("tool_runs", []) if isinstance(row, dict)]
+    authoritative_runs = [
+        row for row in tool_runs
+        if str(row.get("category") or "") != "phase_narrative"
+        and not str(row.get("tool_name") or "").startswith("phase:")
+    ]
+    error_rows = [
+        error for row in authoritative_runs
+        for error in (
+            [row.get("errors")]
+            if isinstance(row.get("errors"), dict)
+            else (row.get("errors") or [])
+        )
+        if isinstance(error, dict)
+    ]
+    private_ip_rejections = [
+        error for error in error_rows
+        if str(error.get("code") or "") == "private_ip_rejected"
+    ]
+    successful_calls = [
+        row for row in trace.get("model_calls", [])
+        if str(row.get("status") or "").lower() == "succeeded"
+    ]
+    coverage_queue = _coverage_queue_projection(session_id, target, all_results)
+    phase_traces = [row for row in trace.get("phases", []) if isinstance(row, dict)]
+
+    def _phase_has_information_gain(row: Dict[str, Any]) -> bool:
+        """A phase proves dynamic execution only with real work, not volume.
+
+        Cycle/action counts alone certified the 47-cycle zero-progress run:
+        every cycle executed exactly one failing tool, so ``cycle_count`` and
+        ``action_count`` sailed past 8 with zero observations, zero evidence
+        links, and zero queue transitions. Require at least two successful
+        executions across at least two distinct tools with at least one
+        evidence-bearing action or two distinct durable tool runs.
+        """
+        items = row.get("trace") if isinstance(row.get("trace"), list) else []
+        successful = [
+            item for item in items
+            if isinstance(item, dict)
+            and str(item.get("status") or "").lower() in {"succeeded", "completed", "tested"}
+            and str(item.get("tool_run_id") or "").strip()
+        ]
+        if len(successful) < 2:
+            return False
+        tools = {str(item.get("tool") or "") for item in successful if str(item.get("tool") or "")}
+        run_ids = {str(item.get("tool_run_id") or "") for item in successful}
+        has_evidence = any(
+            item.get("evidence_ids") for item in successful if isinstance(item, dict)
+        )
+        return (len(tools) >= 2 or len(run_ids) >= 2) and (has_evidence or len(run_ids) >= 2)
+
+    def _session_has_information_gain() -> bool:
+        counts = trace.get("counts") or {}
+        try:
+            if int(counts.get("observations") or 0) > 0:
+                return True
+            if int(counts.get("candidate_evidence_links") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        for candidate in trace.get("candidates", []) or []:
+            if not isinstance(candidate, dict):
+                continue
+            evidence = (
+                candidate.get("evidence_ids")
+                or (candidate.get("metadata") or {}).get("evidence_ids")
+                or candidate.get("observation_ids")
+            )
+            if evidence:
+                return True
+        queue_summary = (coverage_queue or {}).get("summary") or {}
+        try:
+            if int(queue_summary.get("accounted") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return False
+
+    session_gain = _session_has_information_gain()
+    dynamic_execution_proven = session_gain and any(
+        (
+            bool(row.get("dynamic_execution_proven"))
+            or int(row.get("action_count") or 0) > 8
+            or int(row.get("cycle_count") or 0) > 8
+        )
+        and _phase_has_information_gain(row)
+        for row in phase_traces
+    )
+    recovery_test_passed = any(
+        isinstance(((row.get("metrics") or {}).get("recovery")), dict)
+        and bool(((row.get("metrics") or {}).get("recovery") or {}).get("recovered_from_run_id"))
+        for row in authoritative_runs
+    )
+    candidate_evidence_verified = {
+        str(row.get("candidate_id")): bool(
+            (row.get("integrity") or {}).get("status") == "ok"
+            and (
+                str(row.get("status") or "").lower() != "validated"
+                or bool((row.get("integrity") or {}).get("canonical_validation"))
+            )
+        )
+        for row in trace.get("candidates", [])
+        if isinstance(row, dict) and str(row.get("candidate_id") or "")
+    }
+    reduced_tool_outcomes = []
+    for row in authoritative_runs:
+        raw_status = str(row.get("status") or "").lower()
+        normalized_status = {
+            "completed": "succeeded",
+            "tested": "succeeded",
+            "error": "failed",
+        }.get(raw_status, raw_status or "failed")
+        if normalized_status not in {"succeeded", "failed", "partial", "skipped", "cancelled"}:
+            normalized_status = "failed"
+        row_errors = row.get("errors")
+        if isinstance(row_errors, dict):
+            row_errors = [row_errors]
+        first_error = next(
+            (item for item in (row_errors or []) if isinstance(item, dict)),
+            {},
+        )
+        reduced_tool_outcomes.append(ReducedToolOutcome(
+            tool_name=str(row.get("tool_name") or "unknown"),
+            status=normalized_status,
+            capability=str(row.get("category") or row.get("tool_name") or ""),
+            error_code=str(first_error.get("code") or ""),
+        ))
+    reduced_outcome = reduce_execution_outcome(
+        reduced_tool_outcomes,
+        integrity_failure=(trace.get("integrity") or {}).get("status") != "complete",
+        provider_contract_failure=bool(trace.get("reasoning_cycles")) and not successful_calls,
+    )
+    preflight = {
+        # The API is executing this control-plane function. Worker readiness is
+        # proven by the worker-owned repository/capability handoff, not by a
+        # process-local health flag that may belong to another container.
+        "api_ready": True,
+        "worker_ready": bool(execution_repository is not None or worker_capabilities),
+        "target_ready": bool(target and authoritative_runs and not private_ip_rejections),
+        "provider_ready": bool(successful_calls),
+    }
+    # Every projection error is acceptance-relevant. A missing durable table
+    # or an orphan FK must not be mistaken for an empty, clean session.
+    persistence_errors = list(trace.get("integrity", {}).get("errors") or [])
+    acceptance = evaluate_phase1_acceptance(
+        preflight=preflight,
+        tool_runs=tool_runs,
+        reasoning_cycles=trace.get("reasoning_cycles", []),
+        model_calls=trace.get("model_calls", []),
+        model_action_traces=trace.get("model_action_traces", []),
+        candidates=trace.get("candidates", []),
+        validation_errors=[json.dumps(item, sort_keys=True, default=str) for item in persistence_errors],
+        report=report_payload or {},
+        recovery_test_passed=recovery_test_passed,
+        dynamic_execution_proven=dynamic_execution_proven,
+        legacy_provider_errors=[],
+        candidate_evidence_verified=candidate_evidence_verified,
+        coverage_queue=coverage_queue,
+        coverage_required=True,
+    )
+    acceptance["preflight"] = preflight
+    acceptance["trace_projection"] = {
+        "status": (trace.get("integrity") or {}).get("status"),
+        "counts": trace.get("counts") or {},
+        "integrity_errors": persistence_errors,
+    }
+    acceptance["coverage_queue"] = coverage_queue
+    acceptance["execution_outcome"] = {
+        "tool_status": reduced_outcome.tool_status.value,
+        "phase_status": reduced_outcome.phase_status.value,
+        "job_status": reduced_outcome.job_status.value,
+        "acceptance_status": reduced_outcome.acceptance_status.value,
+        "failed_tools": list(reduced_outcome.failed_tools),
+        "incomplete_tools": list(reduced_outcome.incomplete_tools),
+        "reasons": list(reduced_outcome.reasons),
+    }
+    acceptance["observed_result_statuses"] = {
+        phase: _structured_phase_payload(value).get("status")
+        for phase, value in (all_results or {}).items()
+    }
+    return acceptance, trace
+
+
+def _persist_phase1_acceptance(
+    *,
+    session_id: str,
+    job_id: str,
+    acceptance: Dict[str, Any],
+    repository: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Persist the evaluator decision as an append-only workflow event."""
+    try:
+        # The worker injects its durable repository because the API module is
+        # imported in both processes.  Falling back to the process singleton
+        # keeps direct in-process callers compatible, but a worker run must
+        # never write its acceptance event through a different repository
+        # instance (or silently lose it when the two clients diverge).
+        event_repository = repository or durable_execution_repository
+        event_repository.append_event(ExecutionEventV1(
+            session_id=session_id,
+            job_id=job_id,
+            event_type="phase1_acceptance_evaluated",
+            payload={
+                "schema_version": "phase1_acceptance.v1",
+                "gate": "1F",
+                "status": acceptance.get("status"),
+                "acceptance": acceptance,
+            },
+        ))
+        return None
+    except Exception as exc:
+        return {
+            "code": "phase1_acceptance_persistence_failed",
+            "error_type": type(exc).__name__,
+            "message": redact(str(exc))[:500],
+        }
+
+
+def _ingest_phase_result(session_id: str, target: str, phase: str, output: str, run_id: str, status: str = ""):
     """Persist phase narrative as observation only.
 
     Final LLM phase text is not authoritative evidence and can no longer
-    create findings through severity regex parsing.
+    create findings through severity regex parsing. The narrative inherits
+    the authoritative phase status so a failed tool phase can never appear
+    as a successful tool run in the trace.
     """
+    normalized = str(status or "").strip().lower()
+    if normalized not in {"succeeded", "partial", "failed", "cancelled", "blocked"}:
+        normalized = ""
     try:
         trace = _phase_execution_trace(output, phase)
         observation = ObservationV1(
@@ -1368,11 +2207,23 @@ def _ingest_phase_result(session_id: str, target: str, phase: str, output: str, 
             response_excerpt=output[:8000],
             metadata={"phase": phase, "narrative_only": True},
         )
+        derived = ""
+        if not normalized and isinstance(trace, dict):
+            execution = trace.get("execution") if isinstance(trace.get("execution"), dict) else {}
+            for candidate in (
+                str(trace.get("status") or ""),
+                str(execution.get("status") or ""),
+            ):
+                value = candidate.strip().lower()
+                if value in {"succeeded", "partial", "failed", "cancelled", "blocked", "error"}:
+                    derived = "failed" if value == "error" else value
+                    break
         result = ToolResultV1(
             tool_run_id=f"phase_{phase}_{run_id}",
             tool_name=f"phase:{phase}",
             category="phase_narrative",
             target=target,
+            status=normalized or derived or "succeeded",
             summary=(
                 f"Phase {phase} completed; durable autonomous trace is in metrics."
                 if trace else output[:4000]
@@ -1740,9 +2591,9 @@ def _resolve_report_for_export(job_id: str) -> tuple[Dict[str, Any], str]:
     """Resolve a completed report and its durable body for any export format."""
     job = _load_report_job(job_id)
     status = str(job.get("application_status") or job.get("status") or "").lower()
-    if status not in {"done", "succeeded"}:
+    if status not in {"done", "succeeded", "partial"}:
         raise ReportNotReadyError(
-            "Report is not available until the job reaches done.",
+            "Report is not available until the job reaches a reportable terminal state.",
             details={"job_id": job_id, "status": status or "unknown"},
         )
     report = _load_persisted_report(job, job_id)
@@ -1949,7 +2800,7 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
         except Exception:
             structured_run_ids_before = set()
         
-        phase1_success = run_phase1(
+        phase1_status = run_phase1(
             job_id=job_id,
             session_id=session_id,
             target=target,
@@ -1965,7 +2816,14 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
             update_job=update_job,
             save_message=save_message,
             phase_filter=scan_config.get("phase_filter"),
-            result_handler=lambda phase, output, run_id: _ingest_phase_result(session_id, target, phase, output, run_id),
+            result_handler=lambda phase, output, run_id: _ingest_phase_result(
+                session_id,
+                target,
+                phase,
+                output,
+                run_id,
+                status=_structured_phase_payload(output).get("status") or "",
+            ),
             scan_preset=preset,
             recommended_tools=scan_config.get("recommended_tools"),
             planner_context=scan_config.get("planner_context"),
@@ -1973,10 +2831,37 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
             reasoning_fallback_models=(get_setting("reasoning", {}) or {}).get("fallback_model_ids", []),
         )
         
-        if not phase1_success:
+        if phase1_status == "cancelled":
             update_job(job_id, status="cancelled", message="Phase 1 cancelled by user.")
             save_message(session_id, "agent", "JOB CANCELLED by user during Phase 1.")
             return "cancelled"
+
+        if phase1_status not in {"succeeded", "partial"}:
+            phase_error = next(
+                (
+                    value for value in all_results.values()
+                    if isinstance(value, str) and value.startswith("Error:")
+                ),
+                "Phase 1 execution failed.",
+            )
+            phase_logs = get_execution_logs()
+            save_message(session_id, "agent", f"JOB FAILED: {phase_error}")
+            update_job(
+                job_id,
+                status="error",
+                message=phase_error,
+                report=None,
+                logs=phase_logs.get("logs", []),
+                summary=phase_logs.get("summary", {}),
+            )
+            return "error"
+
+        # ``partial`` is an honest data-plane result: some useful work may
+        # have completed while an optional tool, retry, or endpoint remained
+        # incomplete. Keep the job inspectable and let the acceptance gate
+        # decide whether the missing work is tolerable. A hard ``failed``
+        # result above remains fail-closed and never enters analysis.
+        phase1_degraded = phase1_status == "partial"
 
         # Do not let an LLM-generated report turn a provider/tool-contract
         # failure into a successful pentest. The phase narrative is persisted
@@ -1994,6 +2879,19 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
             integrity_error = _execution_integrity_failure(
                 all_results, phase1_logs, structured_runs_after,
             )
+        if integrity_error and phase1_degraded and integrity_error.startswith("phase execution failed:"):
+            # The phase-level partial marker is expected here. Do not erase a
+            # real no-tool result: only downgrade this error when at least one
+            # authoritative tool produced a successful result that can be
+            # reported and reviewed.
+            has_successful_tool = any(
+                str(row.get("status") or "").lower() == "succeeded"
+                for row in structured_runs_after
+                if str(row.get("category") or "") != "phase_narrative"
+                and not str(row.get("tool_name") or "").startswith("phase:")
+            )
+            if has_successful_tool:
+                integrity_error = ""
         if integrity_error:
             message = f"Execution integrity failure: {integrity_error}."
             save_message(session_id, "agent", f"JOB FAILED: {message}")
@@ -2081,6 +2979,7 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
 
         # ── Phase 3: Automated Synthesis & Reporting ─────────────────────────
         assessment_result = None
+        assessment_degraded = False
         if scan_config.get("assessor", True):
             assessment_result = run_phase3(
                 job_id=job_id,
@@ -2102,42 +3001,49 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
                 ).get("fallback_model_ids", []),
             )
             if isinstance(assessment_result, dict) and assessment_result.get("status") != "succeeded":
-                error_code = str(
-                    assessment_result.get("error_code")
-                    or assessment_result.get("persistence_error")
-                    or "provider_failure"
-                )[:200]
-                persistence_detail = assessment_result.get("persistence_error_detail")
-                detail_suffix = ""
-                if isinstance(persistence_detail, dict):
-                    table = str(persistence_detail.get("table") or "")[:128]
-                    cause_type = str(persistence_detail.get("cause_type") or "")[:128]
-                    if table or cause_type:
-                        detail_suffix = f" [{table or 'unknown'}:{cause_type or 'unknown'}]"
-                error_detail_message = ""
-                if isinstance(persistence_detail, dict):
-                    error_detail_message = str(persistence_detail.get("message") or "")
-                if not error_detail_message:
-                    error_detail_message = str(
-                        assessment_result.get("failure")
-                        or f"canonical assessment failed: {error_code}"
+                assessment_status = str(assessment_result.get("status") or "").lower()
+                if assessment_status == "partial":
+                    # A partial synthesis is still a usable, reviewable
+                    # artifact. It must not be relabeled as success, but it
+                    # also must not discard the evidence produced earlier.
+                    assessment_degraded = True
+                else:
+                    error_code = str(
+                        assessment_result.get("error_code")
+                        or assessment_result.get("persistence_error")
+                        or "provider_failure"
+                    )[:200]
+                    persistence_detail = assessment_result.get("persistence_error_detail")
+                    detail_suffix = ""
+                    if isinstance(persistence_detail, dict):
+                        table = str(persistence_detail.get("table") or "")[:128]
+                        cause_type = str(persistence_detail.get("cause_type") or "")[:128]
+                        if table or cause_type:
+                            detail_suffix = f" [{table or 'unknown'}:{cause_type or 'unknown'}]"
+                    error_detail_message = ""
+                    if isinstance(persistence_detail, dict):
+                        error_detail_message = str(persistence_detail.get("message") or "")
+                    if not error_detail_message:
+                        error_detail_message = str(
+                            assessment_result.get("failure")
+                            or f"canonical assessment failed: {error_code}"
+                        )
+                    message = (
+                        "Execution integrity failure: canonical assessment did not complete: "
+                        f"{error_code}{detail_suffix}."
                     )
-                message = (
-                    "Execution integrity failure: canonical assessment did not complete: "
-                    f"{error_code}{detail_suffix}."
-                )
-                save_message(session_id, "agent", f"JOB FAILED: {message}")
-                update_job(
-                    job_id,
-                    status="error",
-                    message=message,
-                    error_code=error_code,
-                    error_message=error_detail_message[:2000],
-                    report=None,
-                    logs=get_execution_logs().get("logs", []),
-                    summary=get_execution_logs().get("summary", {}),
-                )
-                return "error"
+                    save_message(session_id, "agent", f"JOB FAILED: {message}")
+                    update_job(
+                        job_id,
+                        status="error",
+                        message=message,
+                        error_code=error_code,
+                        error_message=error_detail_message[:2000],
+                        report=None,
+                        logs=get_execution_logs().get("logs", []),
+                        summary=get_execution_logs().get("summary", {}),
+                    )
+                    return "error"
 
         # ── Finalize ──────────────────────────────────────────────────────────
         target_state.scan_end = datetime.now().isoformat()
@@ -2145,15 +3051,63 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
 
         # Structured evidence is always authoritative. There is no separate
         # shadow report path that can disagree with the finding pipeline.
+        report_payload: Dict[str, Any] = {}
         try:
-            report = workflow_report.generate(session_id)["markdown"]
+            report_payload = workflow_report.generate(session_id)
+            report = str(report_payload.get("markdown") or "")
         except Exception as report_err:
             print(f"[REPORT] Structured report failed: {report_err}")
             report = "# Structured report unavailable\n\nEvidence persistence or schema migration is not ready. No unvalidated LLM findings were promoted."
 
+        # Re-read the complete authoritative ledger. ``structured_runs_after``
+        # was intentionally scoped to Phase 1 for the earlier integrity
+        # boundary; report/acceptance must include any later canonical runs.
+        try:
+            structured_runs_final = [
+                row for row in structured_repository.list_runs(session_id)
+                if isinstance(row, dict)
+            ]
+        except Exception:
+            structured_runs_final = structured_runs_after
         logs_data = _merge_structured_execution_summary(
-            get_execution_logs(), structured_runs_after,
+            get_execution_logs(), structured_runs_final,
         )
+
+        acceptance, durable_trace = _phase1_acceptance_inputs(
+            session_id=session_id,
+            target=target,
+            all_results=all_results,
+            report_payload=report_payload,
+            execution_repository=execution_repository,
+            worker_capabilities=worker_capabilities,
+        )
+        acceptance_persistence_error = _persist_phase1_acceptance(
+            session_id=session_id,
+            job_id=job_id,
+            acceptance=acceptance,
+            repository=execution_repository,
+        )
+        if acceptance_persistence_error:
+            acceptance = dict(acceptance)
+            acceptance["status"] = "fail"
+            acceptance["persistence_error"] = acceptance_persistence_error
+        acceptance_status = str(acceptance.get("status") or "fail").lower()
+        acceptance_degraded = acceptance_status != "pass"
+        job_degraded = bool(phase1_degraded or assessment_degraded or acceptance_degraded)
+        logs_data["summary"] = {
+            **dict(logs_data.get("summary") or {}),
+            "phase1_status": phase1_status,
+            "assessment_status": (
+                str(assessment_result.get("status") or "succeeded")
+                if isinstance(assessment_result, dict) else "succeeded"
+            ),
+            "acceptance_status": acceptance_status,
+            "acceptance_gate": "1F",
+            "job_outcome": "completed_with_gaps" if job_degraded else "completed",
+            "acceptance_metrics": acceptance.get("metrics") or {},
+            "coverage_work_queue": acceptance.get("coverage_queue"),
+            "trace_projection_status": acceptance.get("trace_projection", {}).get("status"),
+        }
 
         if cancellation_store.is_cancelled(job_id):
             save_message(session_id, "agent", "JOB CANCELLED by user.")
@@ -2182,10 +3136,15 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
                 return "error"
 
             save_message(session_id, "agent", report)
+            terminal_status = "partial" if job_degraded else "done"
+            terminal_message = (
+                "Complete with gaps; Phase 1F acceptance requires review."
+                if job_degraded else "Complete."
+            )
             update_job(
                 job_id,
-                status="done",
-                message="Complete.",
+                status=terminal_status,
+                message=terminal_message,
                 report=report,
                 result_ref=report_file,
                 logs=logs_data["logs"],
@@ -2210,12 +3169,31 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
             except Exception as mem_err:
                 print(f"[MEMORY] Auto-save failed (non-critical): {mem_err}")
 
-            return "done"
+            return terminal_status
 
-    except Exception as e:
-        err = str(e)
-        save_message(session_id, "agent", f"ERROR: {err}")
-        update_job(job_id, status="error", message=err, report=None)
+    except Exception as exc:
+        # Keep the terminal state useful when an unexpected control-plane or
+        # provider exception escapes the phase handlers.  The old catch wrote
+        # only a raw string, which made a post-tool timeout indistinguishable
+        # from a provider failure and dropped the final execution summary.
+        error_type = type(exc).__name__
+        error_text = redact(str(exc or "")).replace("\n", " ")[:2000]
+        diagnostic = f"{error_type}: {error_text}" if error_text else error_type
+        try:
+            failure_logs = get_execution_logs()
+        except Exception:
+            failure_logs = {"logs": [], "summary": {}}
+        save_message(session_id, "agent", f"ERROR: {diagnostic}")
+        update_job(
+            job_id,
+            status="error",
+            message=diagnostic,
+            error_code="application_error",
+            error_message=diagnostic,
+            report=None,
+            logs=failure_logs.get("logs", []),
+            summary=failure_logs.get("summary", {}),
+        )
         return "error"
     finally:
         job_record = jobs.get(job_id, {})
@@ -2231,10 +3209,14 @@ def run_pentest_job(job_id: str, target: str, goal: str, session_id: str, agent_
                 str(job_record.get("status") or ""), job_record.get("status") or ""
             )
         )
-        if action_id and terminal_status in {"done", "error", "cancelled"}:
+        if action_id and terminal_status in {"done", "partial", "error", "cancelled"}:
             try:
                 succeeded = terminal_status == "done"
-                reason = "Approved action completed." if succeeded else str(job_record.get("message") or terminal_status)
+                reason = (
+                    "Approved action completed."
+                    if succeeded
+                    else str(job_record.get("message") or terminal_status)
+                )
                 workflow_dispatcher.complete(
                     session_id, action_id, succeeded=succeeded, reason=reason,
                 )
@@ -3601,46 +4583,82 @@ async def get_execution_trace(session_id: str, _: bool = Depends(require_api_key
     """Return the durable autonomous cycle/action trace for a session."""
     try:
         session_store.require(session_id)
-        runs = structured_repository.list_runs(session_id, 500)
-        phase_traces = []
-        for row in runs:
-            if str(row.get("category") or "") != "phase_narrative":
-                continue
-            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
-            trace = metrics.get("autonomous_trace")
-            if isinstance(trace, dict) and trace.get("trace_version"):
-                phase_traces.append({
-                    "tool_run_id": row.get("tool_run_id", ""),
-                    "tool_name": row.get("tool_name", ""),
-                    **trace,
-                })
-        return {
-            "session_id": session_id,
-            "trace_version": "1.0",
-            "phases": phase_traces,
-            "cycle_count": sum(int(item.get("cycle_count") or 0) for item in phase_traces),
-            "action_count": sum(int(item.get("action_count") or 0) for item in phase_traces),
-            "blocked_action_count": sum(int(item.get("blocked_action_count") or 0) for item in phase_traces),
-        }
+        return _durable_execution_trace(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "execution_trace_projection_failed",
+                "error_type": type(exc).__name__,
+                "message": redact(str(exc))[:500],
+            },
+        ) from exc
 
 
 @app.get("/sessions/{session_id}/candidates")
 async def list_candidate_findings(session_id: str, status: Optional[str] = None, limit: int = 100, _: bool = Depends(require_api_key)):
     try:
         session_store.require(session_id)
-        return {"session_id": session_id, "candidates": structured_repository.list_candidates(session_id, status, min(limit, 500))}
+        raw_candidates = structured_repository.list_candidates(session_id, status, min(limit, 500))
+        projected, projection, _ = _project_candidate_rows(
+            raw_candidates,
+            db=getattr(structured_repository, "sb", None) or supabase,
+            session_id=session_id,
+        )
+        return {"session_id": session_id, "candidates": projected, "projection": projection}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "candidate_projection_failed",
+                "error_type": type(exc).__name__,
+                "message": redact(str(exc))[:500],
+            },
+        ) from exc
 
 
 @app.get("/sessions/{session_id}/candidates/{candidate_id}/validation")
 async def get_candidate_validation(session_id: str, candidate_id: str, _: bool = Depends(require_api_key)):
     try:
-        return {"session_id": session_id, "candidate": structured_repository.get_candidate(session_id, candidate_id), "validations": structured_repository.validations(session_id, candidate_id)}
+        session_store.require(session_id)
+        raw_candidate = structured_repository.get_candidate(session_id, candidate_id)
+        projected, projection, details = _project_candidate_rows(
+            [raw_candidate],
+            db=getattr(structured_repository, "sb", None) or supabase,
+            session_id=session_id,
+        )
+        candidate = projected[0] if projected else dict(raw_candidate)
+        candidate_evidence_ids = set(_projection_ids(candidate.get("evidence_ids")))
+        candidate_evidence = [
+            row for row in details["observations"]
+            if str(row.get("observation_id") or "") in candidate_evidence_ids
+        ]
+        return {
+            "session_id": session_id,
+            "candidate": candidate,
+            "validations": details["validation_runs"],
+            "validation_checks": details["validation_checks"],
+            "validation_traces": details["validation_traces"],
+            "evidence_references": details["candidate_evidence"],
+            "evidence": candidate_evidence,
+            "projection": projection,
+            "integrity": candidate.get("integrity", {}),
+        }
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "candidate_validation_projection_failed",
+                "error_type": type(exc).__name__,
+                "message": redact(str(exc))[:500],
+            },
+        ) from exc
 
 
 @app.post("/sessions/{session_id}/candidates/{candidate_id}/revalidate")

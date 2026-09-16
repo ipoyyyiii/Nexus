@@ -57,3 +57,30 @@ assert fixture_tool.invoke({'target_url': 'http://fixture.local'}).status == 'su
 assert 'crewai' not in sys.modules
 """
     _run_isolated(code)
+
+
+def test_tools_use_only_guarded_transport():
+    """No tool/engine may import raw requests/socket/subprocess for egress.
+
+    ``urllib3.disable_warnings`` is allowed (warning suppression only).
+    ``ssl`` context builders in custom_tools feed the guarded TLS connector.
+    """
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    violations = []
+    for path in sorted((root / "tools").glob("*.py")) + sorted((root / "engines").glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in {"requests", "socket", "subprocess", "httpx"}:
+                        violations.append(f"{path.name}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if (node.module or "").split(".")[0] in {"requests", "socket", "subprocess", "httpx"}:
+                    violations.append(f"{path.name}:{node.lineno}: from {node.module} import ...")
+    assert violations == []

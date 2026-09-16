@@ -27,7 +27,13 @@ def _cancelled_result(url: str) -> ToolResultV1:
 
 
 @tool("human_recon_crawl")
-def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured: bool = False) -> str:
+def human_recon_crawl(
+    url: str,
+    goal: str = "",
+    session_id: str = "",
+    structured: bool = False,
+    scan_context: dict = None,
+) -> str:
     """
     Human-like recon: stateful browser that clicks one-by-one, extracts JS, tries features/buttons,
     captures XHR/fetch after each interaction, and crawls subdomains. Returns GFM report.
@@ -37,6 +43,9 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
         goal: Attack goal for prioritization
         session_id: Session for scope validation & state persistence
         structured: Return redacted browser workflow captures as JSON for Stage 4.
+        scan_context: Immutable mission scope projection supplied by the
+            recon orchestrator. It is metadata-only and never contains
+            credentials or raw browser state.
     """
     if check_cancelled(None):
         return _cancelled_result(url)
@@ -81,6 +90,18 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
         1.0,
         min(120.0, float(human_config.get("llm_timeout_seconds", 30) or 30)),
     )
+    ajax_max_events = max(
+        0,
+        min(100, int(human_config.get("ajax_max_events", 20) or 20)),
+    )
+    passive_settle_ms = max(
+        0,
+        min(5000, int(human_config.get("passive_settle_ms", 250) or 250)),
+    )
+    passive_max_wait_ms = max(
+        0,
+        min(10000, int(human_config.get("passive_max_wait_ms", 1500) or 1500)),
+    )
 
     parsed = urlparse(url)
     hostname = (parsed.hostname or "").lower().rstrip(".")
@@ -94,7 +115,10 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
         and fnmatch.fnmatch(hostname, str(rule.get("pattern") or "").lower())
         for rule in scope_rules
     )
-    if is_local_host and explicit_local_scope:
+    context_is_local_lab = bool(
+        isinstance(scan_context, dict) and scan_context.get("is_local_lab")
+    )
+    if (is_local_host and explicit_local_scope) or context_is_local_lab:
         local_bounds = dict(recon_config.get("local_lab_bounds") or {})
         max_pages = min(
             max_pages,
@@ -122,6 +146,10 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
         navigation_timeout_ms=navigation_timeout_ms,
         dom_settle_ms=dom_settle_ms,
         llm_timeout_seconds=llm_timeout_seconds,
+        scan_context=scan_context,
+        ajax_max_events=ajax_max_events,
+        passive_settle_ms=passive_settle_ms,
+        passive_max_wait_ms=passive_max_wait_ms,
     )
     try:
         result = engine.run()
@@ -137,11 +165,22 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
             "visited_urls": list(engine.visited)[:80],
             "pages_detail": engine.pages_visited,
             "interaction_log": engine.interaction_log[-50:],
-            "xhr_captured": 0,
+            "xhr_captured": sum(
+                int(page.get("xhr", 0) or 0)
+                for page in engine.pages_visited
+                if isinstance(page, dict)
+            ),
             "metrics": {
                 "llm_timeouts": sum(1 for item in engine.interaction_log if item.get("type") == "llm_timeout"),
+                "llm_fallbacks": sum(1 for item in engine.interaction_log if item.get("type") == "llm_fallback"),
                 "navigation_timeouts": sum(1 for item in engine.interaction_log if item.get("type") == "navigation_timeout"),
                 "navigation_failures": sum(1 for item in engine.interaction_log if item.get("type") == "navigation_fail"),
+                "ajax_events_triggered": int(getattr(engine, "_ajax_events_triggered", 0)),
+                "ajax_xhr_seeded": int(getattr(engine, "_ajax_xhr_seeded", 0)),
+                "ajax_frontier_added": int(getattr(engine, "_ajax_events_triggered", 0)),
+                "passive_waits": int(getattr(engine, "_passive_waits", 0)),
+                "passive_wait_ms": int(getattr(engine, "_passive_wait_ms", 0)),
+                "passive_unsettled": int(getattr(engine, "_passive_unsettled", 0)),
                 "termination_reason": "bounded_timeout",
             },
         }
@@ -153,8 +192,24 @@ def human_recon_crawl(url: str, goal: str = "", session_id: str = "", structured
             "visited_urls": list(engine.visited)[:80],
             "pages_detail": engine.pages_visited,
             "interaction_log": engine.interaction_log[-50:],
-            "xhr_captured": 0,
-            "metrics": {},
+            "xhr_captured": sum(
+                int(page.get("xhr", 0) or 0)
+                for page in engine.pages_visited
+                if isinstance(page, dict)
+            ),
+            "metrics": {
+                "llm_timeouts": sum(1 for item in engine.interaction_log if item.get("type") == "llm_timeout"),
+                "llm_fallbacks": sum(1 for item in engine.interaction_log if item.get("type") == "llm_fallback"),
+                "navigation_timeouts": sum(1 for item in engine.interaction_log if item.get("type") == "navigation_timeout"),
+                "navigation_failures": sum(1 for item in engine.interaction_log if item.get("type") == "navigation_fail"),
+                "ajax_events_triggered": int(getattr(engine, "_ajax_events_triggered", 0)),
+                "ajax_xhr_seeded": int(getattr(engine, "_ajax_xhr_seeded", 0)),
+                "ajax_frontier_added": int(getattr(engine, "_ajax_events_triggered", 0)),
+                "passive_waits": int(getattr(engine, "_passive_waits", 0)),
+                "passive_wait_ms": int(getattr(engine, "_passive_wait_ms", 0)),
+                "passive_unsettled": int(getattr(engine, "_passive_unsettled", 0)),
+                "termination_reason": "browser_error",
+            },
         }
     if result.get("status") == "cancelled":
         return _cancelled_result(url)

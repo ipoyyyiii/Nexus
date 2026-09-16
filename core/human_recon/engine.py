@@ -49,6 +49,10 @@ class HumanReconEngine:
         navigation_timeout_ms: int = 10000,
         dom_settle_ms: int = 1000,
         llm_timeout_seconds: float = 30.0,
+        scan_context: Any = None,
+        ajax_max_events: int = 20,
+        passive_settle_ms: int = 250,
+        passive_max_wait_ms: int = 1500,
     ):
         self.session_id = session_id
         self.target = target
@@ -61,10 +65,37 @@ class HumanReconEngine:
         self.navigation_timeout_ms = max(1000, int(navigation_timeout_ms))
         self.dom_settle_ms = max(0, int(dom_settle_ms))
         self.llm_timeout_seconds = max(1.0, float(llm_timeout_seconds))
+        self.scan_context = scan_context
+        self.ajax_max_events = max(0, min(100, int(ajax_max_events)))
+        self.passive_settle_ms = max(0, min(5000, int(passive_settle_ms)))
+        self.passive_max_wait_ms = max(0, min(10000, int(passive_max_wait_ms)))
         self.visited: Set[str] = set()
         self.pages_visited: List[Dict[str, Any]] = []
         self.interaction_log: List[Dict[str, Any]] = []
         self.frontier: List[Dict[str, Any]] = [{"url": target, "depth": 0, "reason": "seed"}]
+        self._last_passive_wait: Dict[str, Any] = {}
+        self._passive_waits = 0
+        self._passive_wait_ms = 0
+        self._passive_unsettled = 0
+        self._ajax_events_triggered = 0
+        self._ajax_xhr_seeded = 0
+
+    def _url_in_scope(self, url: str) -> bool:
+        """Use the mission scan context when present, otherwise legacy rules.
+
+        The typed context is the authoritative browser boundary.  Keeping the
+        legacy helper as a fallback preserves direct unit/tool callers that do
+        not have a session projection, but a context supplied by the
+        orchestrator can never be widened by browser-local scope rules.
+        """
+        if self.scan_context is not None:
+            try:
+                from core.scan_context import scan_context_contains
+
+                return bool(scan_context_contains(self.scan_context, url))
+            except Exception:
+                return False
+        return _in_scope(url, self.scope_rules)
 
     def run(self) -> Dict[str, Any]:
         from tools.playwright_tools import _get_browser, _new_page, _run_async, PWTimeout
@@ -120,10 +151,58 @@ class HumanReconEngine:
                     "error": f"{type(exc).__name__}: {exc}"[:200],
                 })
 
+            # Keep request and response observations in the same row.  The
+            # request event is synchronous, while Playwright exposes response
+            # headers through an async API on some versions.  Matching by
+            # (url, method) is deliberately avoided here: SPAs commonly issue
+            # the same request more than once, so an object-keyed queue keeps
+            # repeated observations separate and prevents headers from being
+            # attached to the wrong request.
+            request_rows: Dict[int, Dict[str, Any]] = {}
+
             def on_req(req):
-                captured.append({"url": req.url, "method": req.method, "type": req.resource_type})
+                row = {
+                    "url": req.url,
+                    "method": req.method,
+                    "type": req.resource_type,
+                }
+                captured.append(row)
+                request_rows[id(req)] = row
+
+            async def on_resp(resp):
+                request = getattr(resp, "request", None)
+                row = request_rows.get(id(request)) if request is not None else None
+                if row is None:
+                    # A response can occasionally arrive after a request
+                    # listener was detached by a test double or browser
+                    # adapter. Preserve it as an independent observation.
+                    row = {
+                        "url": getattr(resp, "url", ""),
+                        "method": getattr(request, "method", "GET") if request is not None else "GET",
+                        "type": getattr(request, "resource_type", "document") if request is not None else "document",
+                    }
+                    captured.append(row)
+                try:
+                    row["response_status"] = int(resp.status)
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                try:
+                    headers = await resp.all_headers()
+                except Exception:
+                    try:
+                        headers = dict(getattr(resp, "headers", {}) or {})
+                    except Exception:
+                        headers = {}
+                if isinstance(headers, dict):
+                    # Response headers may contain Set-Cookie or auth-related
+                    # values. Keep the observation useful for passive rules,
+                    # but always redact before it can leave the browser tool.
+                    row["response_headers"] = redact(
+                        dict(list(headers.items())[:80])
+                    )
 
             page.on("request", on_req)
+            page.on("response", on_resp)
 
             pages_done = 0
             while self.frontier and pages_done < self.max_pages:
@@ -133,7 +212,7 @@ class HumanReconEngine:
                 norm = _normalize(url)
                 if norm in self.visited or depth > self.max_depth:
                     continue
-                if not _in_scope(url, self.scope_rules):
+                if not self._url_in_scope(url):
                     self.interaction_log.append({"type": "skip", "url": url, "reason": "out-of-scope"})
                     continue
                 if check_cancelled(None):
@@ -258,6 +337,22 @@ class HumanReconEngine:
                     continue
                 try:
                     await page.wait_for_timeout(min(self.dom_settle_ms, 5000))
+                    # Passive-wait is a bounded quiescence observation.  It
+                    # runs off the browser loop so response/request events can
+                    # continue to arrive while the capture source settles.
+                    from core.passive_rules import wait_for_quiescence
+
+                    passive_wait = await asyncio.to_thread(
+                        wait_for_quiescence,
+                        lambda: captured,
+                        self.passive_settle_ms,
+                        self.passive_max_wait_ms,
+                    )
+                    self._last_passive_wait = passive_wait
+                    self._passive_waits += 1
+                    self._passive_wait_ms += int(passive_wait.get("waited_ms", 0) or 0)
+                    if not bool(passive_wait.get("settled", True)):
+                        self._passive_unsettled += 1
                     if await page.locator('[data-captcha], #captcha, [id*="captcha" i]').count() > 0:
                         self.interaction_log.append({"type": "pause", "url": url, "reason": "captcha detected"})
                         break
@@ -270,7 +365,73 @@ class HumanReconEngine:
 
                 # Observe
                 snapshot = await _observe(page, url, depth, captured[capture_start:])
-                self.pages_visited.append({"url": redact(url), "depth": depth, "forms": len(snapshot.forms), "forms_detail": redact(snapshot.forms), "inputs": redact(snapshot.inputs), "buttons": redact(snapshot.buttons), "xhr_detail": redact(snapshot.xhr), "xhr": len(snapshot.xhr), "navigation_status": navigation_status, "capture_status": "dom_observed"})
+                # Turn observed XHR/forms/buttons into a ranked frontier.  The
+                # browser still only follows same-context, scope-approved
+                # events; this is discovery metadata, not authorization.
+                from core.ajax_spider import plan_ajax_events
+
+                ajax_events = plan_ajax_events(
+                    snapshot,
+                    captured[capture_start:],
+                    depth,
+                    max_events=self.ajax_max_events,
+                )
+                ajax_rows = [event.to_dict() for event in ajax_events]
+                self.pages_visited.append({
+                    "url": redact(url),
+                    "depth": depth,
+                    "forms": len(snapshot.forms),
+                    "forms_detail": redact(snapshot.forms),
+                    "inputs": redact(snapshot.inputs),
+                    "buttons": redact(snapshot.buttons),
+                    "xhr_detail": redact(snapshot.xhr),
+                    "xhr": len(snapshot.xhr),
+                    "ajax_events": redact(ajax_rows),
+                    "navigation_status": navigation_status,
+                    "capture_status": "dom_observed",
+                    "passive_wait": dict(getattr(self, "_last_passive_wait", {}) or {}),
+                })
+
+                # Put the highest-value AJAX events ahead of ordinary BFS
+                # links.  A click event without a navigational URL points at
+                # the current page and is recorded but not requeued.
+                ajax_seeded = 0
+                for event in ajax_events[:5]:
+                    event_url = str(event.url or "")
+                    if not event_url or event_url == url and event.trigger == "click":
+                        continue
+                    if event.depth > self.max_depth or not self._url_in_scope(event_url):
+                        self.interaction_log.append({
+                            "type": "ajax_skip",
+                            "url": redact(event_url),
+                            "reason": "out-of-scope-or-depth",
+                            "event_id": event.event_id,
+                        })
+                        continue
+                    if _normalize(event_url) in self.visited:
+                        continue
+                    if any(_normalize(row.get("url", "")) == _normalize(event_url) for row in self.frontier):
+                        continue
+                    if len(self.frontier) >= 80:
+                        break
+                    self.frontier.insert(ajax_seeded, {
+                        "url": event_url,
+                        "depth": event.depth,
+                        "reason": f"ajax:{event.trigger}",
+                        "ajax_event_id": event.event_id,
+                    })
+                    ajax_seeded += 1
+                    self.interaction_log.append({
+                        "type": "ajax_seed",
+                        "url": redact(event_url),
+                        "event_id": event.event_id,
+                        "trigger": event.trigger,
+                        "parent_url": redact(event.parent_url),
+                    })
+                self._ajax_events_triggered = getattr(self, "_ajax_events_triggered", 0) + ajax_seeded
+                self._ajax_xhr_seeded = getattr(self, "_ajax_xhr_seeded", 0) + sum(
+                    1 for event in ajax_events[:5] if event.trigger in {"xhr", "websocket", "sse"}
+                )
 
                 # Decide
                 try:
@@ -409,7 +570,7 @@ class HumanReconEngine:
                 # Expand frontier from current page links (BFS, limited)
                 for link in snapshot.links[:5]:
                     if _normalize(link) not in self.visited and len(self.frontier) < 80:
-                        if _in_scope(link, self.scope_rules):
+                        if self._url_in_scope(link):
                             self.frontier.append({"url": link, "depth": depth + 1, "reason": "discovered link"})
 
                 pages_done += 1
@@ -439,6 +600,13 @@ class HumanReconEngine:
                     "max_pages": self.max_pages,
                     "max_depth": self.max_depth,
                     "max_clicks_per_page": self.max_clicks_per_page,
+                    "ajax_events_triggered": int(getattr(self, "_ajax_events_triggered", 0)),
+                    "ajax_xhr_seeded": int(getattr(self, "_ajax_xhr_seeded", 0)),
+                    "ajax_frontier_added": int(getattr(self, "_ajax_events_triggered", 0)),
+                    "ajax_max_events": self.ajax_max_events,
+                    "passive_waits": int(getattr(self, "_passive_waits", 0)),
+                    "passive_wait_ms": int(getattr(self, "_passive_wait_ms", 0)),
+                    "passive_unsettled": int(getattr(self, "_passive_unsettled", 0)),
                 },
             }
 

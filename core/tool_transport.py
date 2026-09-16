@@ -9,17 +9,58 @@ in tools and engines.
 from __future__ import annotations
 
 import os
+import ssl as _ssl
 import socket as _socket
 import subprocess as _subprocess
+import threading as _threading
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 import requests as _requests
+import httpx as _httpx
 
 from core.execution_contract import ResourceBudgetV1
 from core.identity_context import get_execution_context
 from core.safety_kernel import SafetyKernel, SafetyViolation, GuardedHttpClient
+
+
+_PROVIDER_HTTP_CLIENTS: dict[float, _httpx.Client] = {}
+_PROVIDER_HTTP_CLIENTS_LOCK = _threading.Lock()
+
+
+def provider_http_client(timeout_seconds: float | None = None) -> _httpx.Client:
+    """Return a proxy-independent HTTP/1.1 client for model providers.
+
+    Provider calls are still initiated by the model SDK and governed by the
+    reasoning gateway. Keeping this client in the transport boundary prevents
+    local ngrok inference from inheriting notebook proxy variables or
+    negotiating HTTP/2 with a tunnel that is only reliable over HTTP/1.1.
+    """
+
+    try:
+        effective_timeout = max(30.0, float(timeout_seconds or 600.0))
+    except (TypeError, ValueError):
+        effective_timeout = 600.0
+    profile = round(effective_timeout, 3)
+    with _PROVIDER_HTTP_CLIENTS_LOCK:
+        existing = _PROVIDER_HTTP_CLIENTS.get(profile)
+        if existing is not None and not existing.is_closed:
+            return existing
+        timeout = _httpx.Timeout(
+            connect=min(30.0, effective_timeout),
+            read=effective_timeout,
+            write=min(60.0, effective_timeout),
+            pool=min(30.0, effective_timeout),
+        )
+        client = _httpx.Client(
+            http2=False,
+            trust_env=False,
+            follow_redirects=True,
+            timeout=timeout,
+        )
+        _PROVIDER_HTTP_CLIENTS[profile] = client
+        return client
 
 
 def _context():
@@ -145,6 +186,10 @@ class GuardedResolver:
         self._check(host)
         return _socket.gethostbyname(host)
 
+    def gethostbyname_ex(self, host: str):
+        self._check(host)
+        return _socket.gethostbyname_ex(host)
+
     def getaddrinfo(self, host: str, port: Any, *args: Any, **kwargs: Any):
         self._check(host, int(port or 443))
         return _socket.getaddrinfo(host, port, *args, **kwargs)
@@ -229,6 +274,94 @@ class _SocketFacade:
             attempt_id=context.attempt_id, tool_run_id=context.tool_run_id,
         )
         return _socket.create_connection(address, timeout=timeout, source_address=source_address)
+
+    def create_tls_connection(
+        self,
+        address: tuple[str, int],
+        *,
+        server_hostname: str,
+        context: _ssl.SSLContext,
+        timeout: float | None = None,
+    ):
+        """Open a scope-checked TLS socket, preferring IPv4 for Docker labs.
+
+        The legacy TLS analyzer needs certificate-level access rather than an
+        HTTP response.  It must still use the same safety kernel as every
+        other network capability.  Non-default TLS ports are allowed only
+        for the exact, explicitly authorized local-lab origin; other targets
+        retain the existing raw-network approval requirement.
+        """
+        host, port = address
+        port = int(port)
+        context_state = _context()
+        target = f"https://{host}:{port}"
+        exact_local_lab = (
+            bool(context_state.authorized_lab_mode)
+            and str(context_state.authorized_lab_origin or "").rstrip("/").lower()
+            == target.rstrip("/").lower()
+        )
+        if port not in {80, 443} and not (
+            exact_local_lab
+            or (
+                "raw-network" in context_state.worker_capabilities
+                and context_state.approval_granted
+            )
+        ):
+            raise SafetyViolation(
+                "raw_network_approval_required",
+                "Non-default TLS ports require exact local-lab authorization or raw-network approval.",
+            )
+        if context_state.safety_kernel is None:
+            raise SafetyViolation("missing_safety_kernel", "TLS capability has no safety kernel.")
+
+        context_state.safety_kernel.require(
+            context_state.session_id,
+            "tls_connect",
+            target,
+            job_id=context_state.job_id,
+            attempt_id=context_state.attempt_id,
+            identity_id=context_state.identity_id,
+            tool_run_id=context_state.tool_run_id,
+            budget=context_state.budget or ResourceBudgetV1(),
+            approved=context_state.approval_granted,
+        )
+        context_state.safety_kernel.account(
+            context_state.session_id,
+            context_state.job_id,
+            target,
+            budget=context_state.budget or ResourceBudgetV1(),
+            attempt_id=context_state.attempt_id,
+            tool_run_id=context_state.tool_run_id,
+        )
+
+        # Docker's host gateway can advertise an unreachable IPv6 address.
+        # The lab's published endpoint is IPv4, so use an AF_INET socket and
+        # retain an explicit timeout instead of inheriting a blocking connect.
+        addresses = _socket.getaddrinfo(
+            host,
+            port,
+            family=_socket.AF_INET,
+            type=_socket.SOCK_STREAM,
+        )
+        last_error: BaseException | None = None
+        for _family, _kind, _proto, _canonname, sockaddr in addresses:
+            raw_sock = _socket.socket(_family, _kind, _proto)
+            try:
+                raw_sock.settimeout(timeout)
+                raw_sock.connect(sockaddr)
+                return context.wrap_socket(
+                    raw_sock,
+                    server_hostname=server_hostname,
+                )
+            except BaseException as exc:
+                last_error = exc
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+        if last_error is not None:
+            raise last_error
+        raise OSError(f"No IPv4 address resolved for {host}:{port}")
 
 
 guarded_socket = _SocketFacade()

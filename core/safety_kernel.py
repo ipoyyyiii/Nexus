@@ -430,6 +430,47 @@ class SafetyKernel:
         return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
+def _allow_insecure_tls_for_url(url: str) -> bool:
+    """Allow a self-signed certificate only for an authorized lab origin.
+
+    Legacy tools historically pass ``verify=False`` for HTTPS probes. The
+    guarded client must not let that flag disable certificate validation for
+    an arbitrary target. An explicitly authorized local lab is the one
+    exception because benchmark fixtures commonly use a self-signed cert.
+    The comparison is origin-exact, including the port, and is evaluated for
+    every redirect hop by the caller.
+    """
+    try:
+        from core.config_loader import get_setting
+
+        if not bool(get_setting("safety.tls_verify", True)):
+            return True
+    except Exception:
+        pass
+
+    try:
+        from core.identity_context import get_execution_context
+
+        context = get_execution_context()
+    except Exception:
+        context = None
+
+    if context is None or not bool(getattr(context, "authorized_lab_mode", False)):
+        return False
+
+    effective_url = str(url or "").strip()
+    authorized_origin = str(getattr(context, "authorized_lab_origin", "") or "").strip()
+    if not effective_url or not authorized_origin:
+        return False
+
+    try:
+        if urlsplit(effective_url).scheme.lower() != "https":
+            return False
+        return SafetyKernel.origin(effective_url) == SafetyKernel.origin(authorized_origin)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 class GuardedHttpClient:
     """Requests-compatible client with per-context scope and budget checks."""
 
@@ -483,8 +524,8 @@ class GuardedHttpClient:
         provider_id = str(kwargs.pop("provider_id", "") or "")
         credential_attempt = bool(kwargs.pop("credential_attempt", False))
         requested_redirects = bool(kwargs.pop("allow_redirects", False))
+        requested_verify = kwargs.pop("verify", True)
         configured_proxy = self._validated_proxy(kwargs.pop("proxies", None))
-        kwargs["verify"] = True
         kwargs["headers"] = headers
         kwargs.setdefault("timeout", 10)
         kwargs["allow_redirects"] = False
@@ -505,6 +546,15 @@ class GuardedHttpClient:
                 mutation=mutation,
                 allow_private=allow_private,
                 provider_id=provider_id,
+            )
+            # ``verify=False`` is honored only for the exact authorized lab
+            # origin (or when the operator globally disabled TLS validation).
+            # All other requests remain certificate-verified even if a legacy
+            # tool asks for insecure verification.
+            kwargs["verify"] = (
+                False
+                if requested_verify is False and _allow_insecure_tls_for_url(current_url)
+                else requested_verify if requested_verify is not False else True
             )
             response = self._session.request(method, current_url, **kwargs)
             captured = min(len(response.content), self.budget.max_response_bytes)

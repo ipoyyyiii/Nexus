@@ -233,6 +233,35 @@ def test_fk_failure_is_typed_and_candidate_is_not_promoted():
     assert "validation_traces_v2" not in supabase.records
 
 
+def test_transient_validation_write_is_retried_idempotently(monkeypatch):
+    supabase = _Supabase()
+    supabase.records["candidate_findings"] = [{
+        "candidate_id": "cand-test",
+        "session_id": "session-test",
+    }]
+    trace, decision = _v2_trace()
+    original_execute = _Query.execute
+    state = {"failed": False}
+
+    def flaky_execute(query):
+        if (
+            query.table_name == "validation_runs"
+            and query.operation == "upsert"
+            and not state["failed"]
+        ):
+            state["failed"] = True
+            raise TimeoutError("read operation timed out after commit")
+        return original_execute(query)
+
+    monkeypatch.setattr(_Query, "execute", flaky_execute)
+    receipt = DetectionValidationRepository(supabase).save_trace(trace, decision)
+
+    assert receipt.candidate_id == "cand-test"
+    assert state["failed"] is True
+    assert len(supabase.records["validation_runs"]) == 1
+    assert len(supabase.records["validation_checks"]) == 1
+
+
 def test_candidate_id_reuse_across_sessions_is_rejected():
     store = _Store()
     store.sb.records["candidate_findings"] = [{
@@ -243,6 +272,34 @@ def test_candidate_id_reuse_across_sessions_is_rejected():
         StructuredRepository(store).persist("session-test", _tool_result(), [])
 
     assert exc_info.value.details["operation"] == "candidate_session_ownership"
+
+
+def test_candidate_evidence_missing_observation_is_typed_before_validation():
+    store = _Store()
+    result = _tool_result()
+    result.observations = []
+
+    with pytest.raises(ValidationPersistenceError) as exc_info:
+        StructuredRepository(store).persist("session-test", result, [])
+
+    assert exc_info.value.details["operation"] == "candidate_observation_verify"
+    assert exc_info.value.details["reason"] == "observation_not_persisted"
+
+
+def test_candidate_evidence_cannot_cross_session_boundary():
+    store = _Store()
+    store.sb.records["observations"] = [{
+        "observation_id": "obs-test",
+        "session_id": "other-session",
+    }]
+    result = _tool_result()
+    result.observations = []
+
+    with pytest.raises(ValidationPersistenceError) as exc_info:
+        StructuredRepository(store).persist("session-test", result, [])
+
+    assert exc_info.value.details["operation"] == "candidate_observation_session_ownership"
+    assert exc_info.value.details["owner_session_id"] == "other-session"
 
 
 def test_validated_status_without_durable_success_is_rejected_and_staged_safe():

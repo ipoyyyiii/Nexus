@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from core.target_state import TargetState
+from core.persistence_retry import execute_with_persistence_retry
 
 
 SESSION_CONTEXT_SQL = """
@@ -81,6 +82,44 @@ def validate_session_scope(domain: str, rules: List[Dict[str, Any]]) -> tuple[bo
     return True, "Scope accepted."
 
 
+def validate_local_lab_scope_consistency(target_url: str, rules: List[Dict[str, Any]]) -> Optional[str]:
+    """Reject a local target whose session rules lack the private opt-in.
+
+    Returns an explicit guidance message, or ``None`` when consistent.
+    Non-local targets are untouched: their private handling (if any) stays
+    with the safety kernel. This keeps setup fail-fast instead of letting
+    a half-authorized session fail 46 times mid-run.
+    """
+    try:
+        from core.authorized_lab_mode import _is_local_lab_hostname
+
+        parsed = urlparse(target_url if "://" in target_url else f"https://{target_url}")
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname or not _is_local_lab_hostname(hostname):
+            return None
+    except Exception:
+        return None
+    import fnmatch as _fnmatch
+
+    for rule in rules or []:
+        if not isinstance(rule, dict):
+            continue
+        pattern = str(rule.get("pattern") or "").strip().lower()
+        if (
+            rule.get("rule_type") == "allow"
+            and bool(rule.get("allow_private", False))
+            and pattern
+            and _fnmatch.fnmatch(hostname, pattern)
+        ):
+            return None
+    return (
+        f"Target '{hostname}' looks like a local lab, but no session allow rule "
+        "carries allow_private:true matching it. Add an allow rule for this "
+        "hostname with allow_private:true, or the safety kernel will reject "
+        "every tool with private_ip_rejected."
+    )
+
+
 class SessionStore:
     def __init__(self, supabase_client):
         self.sb = supabase_client
@@ -101,6 +140,9 @@ class SessionStore:
         valid, reason = validate_session_scope(domain, scope_rules)
         if not valid:
             raise ValueError(reason)
+        lab_gap = validate_local_lab_scope_consistency(normalized, scope_rules)
+        if lab_gap:
+            raise ValueError(lab_gap)
 
         session = self.sb.table("sessions").insert({
             "title": f"{domain} · {goal.strip()[:80]}"
@@ -132,7 +174,13 @@ class SessionStore:
         except ValueError:
             return None
         try:
-            result = self.sb.table("session_context").select("*").eq("session_id", session_id).limit(1).execute()
+            result = execute_with_persistence_retry(
+                lambda: self.sb.table("session_context")
+                .select("*")
+                .eq("session_id", session_id)
+                .limit(1)
+                .execute()
+            )
         except Exception as exc:
             if "invalid input syntax for type uuid" in str(exc).lower():
                 return None
@@ -146,7 +194,25 @@ class SessionStore:
         return context
 
     def load_state(self, session_id: str) -> TargetState:
-        context = self.require(session_id)
+        # State read-back is on the hot path after every autonomous action.
+        # Avoid fetching the complete session row (which can contain a large
+        # workflow projection) and retry one transient control-plane timeout
+        # at this single boundary.  A persistent failure still raises and the
+        # caller remains fail-closed rather than using stale state.
+        try:
+            uuid.UUID(session_id)
+        except ValueError as exc:
+            raise ValueError("Session setup not found. Create a new session first.") from exc
+        result = execute_with_persistence_retry(
+            lambda: self.sb.table("session_context")
+            .select("target_state,target_url,attack_goal")
+            .eq("session_id", session_id)
+            .limit(1)
+            .execute()
+        )
+        if not result.data:
+            raise ValueError("Session setup not found. Create a new session first.")
+        context = result.data[0]
         state_data = context.get("target_state") or {}
         return TargetState.from_dict(state_data) if state_data.get("url") else TargetState(
             url=context["target_url"], goal=context["attack_goal"]
@@ -165,7 +231,16 @@ class SessionStore:
         }
         if phase:
             values["phase"] = phase
-        self.sb.table("session_context").update(values).eq("session_id", session_id).execute()
+        # The update is idempotent for this session and may have committed
+        # before a control-plane ReadTimeout reached the client.  Retry the
+        # exact stable-key update so one transient Supabase read timeout does
+        # not abort an otherwise healthy autonomous phase.
+        execute_with_persistence_retry(
+            lambda: self.sb.table("session_context")
+            .update(values)
+            .eq("session_id", session_id)
+            .execute()
+        )
 
     def save_job(self, job: Dict[str, Any]) -> None:
         payload = {key: value for key, value in job.items() if key not in {"job_id", "session_id", "status", "target", "goal", "created_at", "updated_at"}}

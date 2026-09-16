@@ -11,11 +11,13 @@ from core.tool_transport import guarded_subprocess as subprocess
 import tempfile
 import os
 import json
+from urllib.parse import urlsplit
 from core.tool_decorator import langchain_tool as tool
 from core.rate_limiter import rate_limiter
 from core.cancellation import check_cancelled
 from core.checkpoint import require_approval
-from core.auth_store import get_auth_kwargs
+from core.coverage_work_queue import normalize_work_target
+from core.structured_contract import ObservationV1, ToolErrorV1, ToolResultV1
 
 try:
     import urllib3
@@ -37,6 +39,97 @@ def _logger():
     return exec_logger
 
 
+def _binary_session_metrics(url: str) -> dict:
+    """Return an explicit anonymous ledger for gobuster/ffuf.
+
+    These binaries have no safe interface for the Nexus auth vault.  They
+    must not imply authenticated coverage or copy credentials into a command
+    line, file, or result envelope.
+    """
+    try:
+        from core.identity_context import get_execution_context
+        from core.session_rules import SessionDirectiveV1, attach_session_to_kwargs
+
+        context = get_execution_context()
+        raw = {
+            "session_id": getattr(context, "session_id", "") if context else "",
+            "identity_id": getattr(context, "identity_id", "") if context else "",
+            "auth_context_id": getattr(context, "auth_context_id", "") if context else "",
+        }
+        _, requested = attach_session_to_kwargs(_domain_of(url), raw)
+        directive = SessionDirectiveV1(
+            domain=requested.domain,
+            session_id=requested.session_id,
+            identity_id=requested.identity_id,
+            auth_context_id=requested.auth_context_id,
+            action="anonymous",
+            reason="binary_scanner_cannot_inject_session",
+        )
+        requested_action = requested.action
+    except Exception:
+        directive = {
+            "schema_version": "1.0",
+            "domain": _domain_of(url),
+            "action": "anonymous",
+            "reason": "binary_scanner_cannot_inject_session",
+            "cookie_names": [],
+            "header_names": [],
+            "storage_state_present": False,
+        }
+        requested_action = "anonymous"
+    return {
+        "session": directive.to_dict() if hasattr(directive, "to_dict") else directive,
+        "session_action": "anonymous",
+        "interaction_log": [{
+            "type": "session_attach",
+            "action": "anonymous",
+            "requested_action": requested_action,
+            "reason": "binary_scanner_cannot_inject_session",
+            "domain": _domain_of(url),
+        }],
+    }
+
+
+def _safe_path_url(path: str, base_url: str) -> str:
+    value = str(path or "").strip()
+    if not value:
+        return ""
+    if value.startswith("http://") or value.startswith("https://"):
+        candidate = value
+    else:
+        candidate = base_url.rstrip("/") + "/" + value.lstrip("/")
+    try:
+        parsed = urlsplit(candidate)
+        if parsed.username or parsed.password or parsed.fragment:
+            return ""
+    except ValueError:
+        return ""
+    return normalize_work_target(candidate, base_url)
+
+
+def _typed_dir_result(
+    url: str,
+    status: str,
+    summary: str,
+    metrics: dict,
+    *,
+    observations: list[ObservationV1] | None = None,
+    errors: list[ToolErrorV1] | None = None,
+    wordlist: str = "common",
+) -> ToolResultV1:
+    return ToolResultV1(
+        tool_name="dir_bruteforce_scanner",
+        category="recon",
+        target=url,
+        status=status,
+        inputs_redacted={"url": url, "wordlist": wordlist},
+        summary=summary,
+        observations=observations or [],
+        metrics=metrics,
+        errors=errors or [],
+    )
+
+
 # ── Common Wordlists ─────────────────────────────────────────────────────────
 WORDLISTS = {
     "common": "/usr/share/wordlists/common.txt",
@@ -51,6 +144,7 @@ WORDLISTS = {
 
 def _run_gobuster(url: str, wordlist: str, logger, threads: int = 10) -> list:
     """Run gobuster and return findings."""
+    output_file = ""
     try:
         with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
             output_file = f.name
@@ -113,6 +207,7 @@ def _run_gobuster(url: str, wordlist: str, logger, threads: int = 10) -> list:
 
 def _run_ffuf(url: str, wordlist: str, logger, threads: int = 10) -> list:
     """Run ffuf and return findings."""
+    output_file = ""
     try:
         with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
             output_file = f.name
@@ -186,8 +281,37 @@ def dir_bruteforce_scanner(url: str, wordlist: str = "common") -> str:
     """
     tool_name = "Dir Bruteforce Scanner"
     logger = _logger()
-    logger.add_log(tool_name, "START", f"Starting directory bruteforce on {url}")
-    if check_cancelled(logger): return "CANCELLED: job cancelled by user."
+    if logger:
+        logger.add_log(tool_name, "START", f"Starting directory bruteforce on {url}")
+    session_metrics = _binary_session_metrics(url)
+    if wordlist not in WORDLISTS:
+        return _typed_dir_result(
+            url, "failed", "Directory bruteforce rejected: unknown wordlist.", session_metrics,
+            errors=[ToolErrorV1(code="invalid_wordlist", message="wordlist is not registered")],
+            wordlist=str(wordlist),
+        )
+    try:
+        parsed_url = urlsplit(str(url).strip())
+        valid_url = (
+            parsed_url.scheme.lower() in {"http", "https"}
+            and bool(parsed_url.hostname)
+            and not parsed_url.username
+            and not parsed_url.password
+        )
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        return _typed_dir_result(
+            url, "failed", "Directory bruteforce rejected: invalid target URL.", session_metrics,
+            errors=[ToolErrorV1(code="invalid_target", message="target must be an HTTP(S) URL without credentials")],
+            wordlist=str(wordlist),
+        )
+    if check_cancelled(logger):
+        return _typed_dir_result(
+            url, "cancelled", "Directory bruteforce cancelled before dispatch.", session_metrics,
+            errors=[ToolErrorV1(code="cancelled", message="job cancelled by user")],
+            wordlist=str(wordlist),
+        )
 
     approved = require_approval(
         action=f"Directory bruteforce on {url}",
@@ -196,7 +320,11 @@ def dir_bruteforce_scanner(url: str, wordlist: str = "common") -> str:
         exec_logger=logger,
     )
     if not approved:
-        return "CANCELLED: approval rejected or timeout."
+        return _typed_dir_result(
+            url, "cancelled", "Directory bruteforce cancelled: approval rejected or timed out.", session_metrics,
+            errors=[ToolErrorV1(code="approval_rejected", message="approval rejected or timed out")],
+            wordlist=str(wordlist),
+        )
 
     domain = _domain_of(url)
 
@@ -205,9 +333,11 @@ def dir_bruteforce_scanner(url: str, wordlist: str = "common") -> str:
     if not os.path.exists(wordlist_path):
         # Fallback to common.txt
         wordlist_path = WORDLISTS["common"]
-        logger.add_log(tool_name, "WARNING", f"Wordlist not found: {wordlist_path}, using common.txt")
+        if logger:
+            logger.add_log(tool_name, "WARNING", f"Wordlist not found: {wordlist_path}, using common.txt")
 
-    logger.add_log(tool_name, "PROCESSING", f"Using wordlist: {wordlist_path}")
+    if logger:
+        logger.add_log(tool_name, "PROCESSING", f"Using wordlist: {wordlist_path}")
 
     # Try gobuster first, fallback to ffuf
     findings = []
@@ -218,23 +348,30 @@ def dir_bruteforce_scanner(url: str, wordlist: str = "common") -> str:
     ffuf_available = os.path.exists("/usr/local/bin/ffuf")
 
     if gobuster_available:
-        logger.add_log(tool_name, "PROCESSING", "Running gobuster...")
+        if logger:
+            logger.add_log(tool_name, "PROCESSING", "Running gobuster...")
         findings = _run_gobuster(url, wordlist_path, logger, threads=10)
         tool_used = "gobuster"
     elif ffuf_available:
-        logger.add_log(tool_name, "PROCESSING", "Running ffuf...")
+        if logger:
+            logger.add_log(tool_name, "PROCESSING", "Running ffuf...")
         findings = _run_ffuf(url, wordlist_path, logger, threads=10)
         tool_used = "ffuf"
     else:
-        return "ERROR: Neither gobuster nor ffuf found. Install one of them."
+        return _typed_dir_result(
+            url, "failed", "Neither gobuster nor ffuf was found.", session_metrics,
+            errors=[ToolErrorV1(code="directory_binary_missing", message="neither gobuster nor ffuf was found")],
+            wordlist=str(wordlist),
+        )
 
-    # Deduplicate findings
+    # Canonicalize and scope-filter findings before they become observations.
     seen_paths = set()
     unique_findings = []
     for f in findings:
-        if f["path"] not in seen_paths:
-            seen_paths.add(f["path"])
-            unique_findings.append(f)
+        normalized = _safe_path_url(f.get("path", ""), url)
+        if normalized and normalized not in seen_paths:
+            seen_paths.add(normalized)
+            unique_findings.append({**f, "path": normalized})
 
     # Sort by status code
     unique_findings.sort(key=lambda x: x.get("status", 0))
@@ -270,5 +407,26 @@ def dir_bruteforce_scanner(url: str, wordlist: str = "common") -> str:
     if not unique_findings:
         output += "\n[✅] No hidden directories/files found.\n"
 
-    logger.add_log(tool_name, "SUCCESS", f"Dir bruteforce complete. Found: {len(unique_findings)} paths")
-    return output
+    observations = [
+        ObservationV1(
+            role="external",
+            kind="directory_discovery",
+            summary="Path discovered by directory content enumeration.",
+            target_url=item["path"],
+            method="GET",
+            status_code=item.get("status") or None,
+            metadata={"source": tool_used, "wordlist": wordlist, "session_action": "anonymous"},
+        )
+        for item in unique_findings
+    ]
+    session_metrics.update({
+        "paths_discovered": len(unique_findings),
+        "scope_filtered": True,
+        "tool_used": tool_used,
+    })
+    if logger:
+        logger.add_log(tool_name, "SUCCESS", f"Dir bruteforce complete. Found: {len(unique_findings)} paths")
+    return _typed_dir_result(
+        url, "succeeded", output, session_metrics,
+        observations=observations, wordlist=str(wordlist),
+    )

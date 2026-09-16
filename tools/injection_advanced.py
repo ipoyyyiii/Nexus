@@ -1,4 +1,6 @@
+import hashlib
 import json
+from typing import Any
 from core.tool_transport import guarded_requests as requests
 import re
 import urllib3
@@ -21,6 +23,208 @@ def _domain_of(url: str) -> str:
 def _logger():
     from tools.custom_tools import exec_logger
     return exec_logger
+
+
+def _response_excerpt(response, limit: int = 2500) -> str:
+    """Return bounded response evidence; target content stays untrusted."""
+    return str(getattr(response, "text", "") or "")[:limit]
+
+
+def _response_time_ms(response) -> float:
+    elapsed = getattr(response, "elapsed", None)
+    seconds = getattr(elapsed, "total_seconds", lambda: 0.0)()
+    try:
+        return round(max(0.0, float(seconds)) * 1000.0, 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _request_url(url: str, parameter: str, value: str) -> str:
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{quote(str(parameter))}={quote(str(value))}"
+
+
+def _typed_injection_bundle(
+    url: str,
+    parameter: str,
+    payload: str,
+    family: str,
+    *,
+    test_url: str = "",
+    method: str = "GET",
+    post_data: str = "",
+    true_payload: str = "",
+    false_payload: str = "",
+) -> tuple[list[dict], dict]:
+    """Capture a bounded four-role differential for an injection candidate.
+
+    This helper intentionally returns evidence, not a validation decision.  A
+    legacy scanner signal is useful for triage, but only the V2 validator may
+    promote it after checking the four roles and family-specific differential.
+    """
+    family = str(family or "unknown").lower().strip()
+    signature = {
+        "xpath": re.compile(r"xpath|xquery|xml query|invalid expression|expected token|unterminated string", re.I),
+        "ldap": re.compile(r"ldap(?:[_ -](?:search|bind|filter))?|invalid dn syntax|invalid filter|unwillingtoperform|sizelimit exceeded|distinguishedname|objectclass", re.I),
+        "nosql": re.compile(r"mongodb|mongo(?:db)?|couchdb|nosql|\$where|\$gt|\$ne|\$regex|bson|cast to objectid failed", re.I),
+        "sqli": re.compile(r"sql syntax|sqlstate|mysql|postgresql|sqlite|ora-\d+|odbc", re.I),
+    }.get(family, re.compile(r"$^"))
+
+    domain = _domain_of(url)
+    baseline = test = control = reproduction = None
+    control_url = _request_url(url, parameter or "nexus_probe", "NEXUS_CONTROL_7b8d")
+    request_method = str(method or "GET").upper()
+
+    def do_request(target_url: str, *, body: str = ""):
+        try:
+            rate_limiter.wait(domain)
+            if request_method == "POST":
+                return auth_post(
+                    target_url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=5,
+                    verify=False,
+                )
+            return auth_get(target_url, timeout=5, verify=False)
+        except Exception:
+            return None
+
+    baseline = do_request(url)
+    if request_method == "POST":
+        test = do_request(test_url or url, body=post_data or payload)
+        reproduction = do_request(test_url or url, body=post_data or payload)
+    else:
+        effective_test_url = test_url or _request_url(url, parameter or "nexus_probe", payload)
+        test = do_request(effective_test_url)
+        reproduction = do_request(effective_test_url)
+    control = do_request(control_url)
+
+    responses = {
+        "baseline": baseline,
+        "test": test,
+        "negative_control": control,
+        "reproduction": reproduction,
+    }
+    rows: list[dict] = []
+    for role, response in responses.items():
+        if response is None:
+            continue
+        body = _response_excerpt(response)
+        rows.append({
+            "role": role,
+            "kind": "http_exchange",
+            "target_url": url if role in {"baseline", "negative_control"} else (test_url or url),
+            "method": request_method,
+            "status_code": getattr(response, "status_code", None),
+            "response_time_ms": _response_time_ms(response),
+            "response_excerpt": body,
+            "metadata": {
+                "injection_family": family,
+                "iteration": 0 if role == "baseline" else (1 if role in {"test", "negative_control"} else 2),
+                "family_signal": bool(signature.search(body)),
+            },
+        })
+
+    by_role = {row["role"]: row for row in rows}
+    baseline_row = by_role.get("baseline")
+    test_row = by_role.get("test")
+    control_row = by_role.get("negative_control")
+    repro_row = by_role.get("reproduction")
+    baseline_body = str(baseline_row.get("response_excerpt") or "") if baseline_row else ""
+    test_body = str(test_row.get("response_excerpt") or "") if test_row else ""
+    control_body = str(control_row.get("response_excerpt") or "") if control_row else ""
+    repro_body = str(repro_row.get("response_excerpt") or "") if repro_row else ""
+    baseline_status = baseline_row.get("status_code") if baseline_row else None
+    test_status = test_row.get("status_code") if test_row else None
+
+    true_matches = False
+    false_differs = False
+    if true_payload and false_payload and request_method == "GET":
+        true_response = do_request(_request_url(url, parameter or "nexus_probe", true_payload))
+        false_response = do_request(_request_url(url, parameter or "nexus_probe", false_payload))
+        if true_response is not None and false_response is not None and baseline is not None:
+            true_matches = (
+                getattr(true_response, "status_code", None) == getattr(baseline, "status_code", None)
+                and _response_excerpt(true_response) == _response_excerpt(baseline)
+            )
+            false_differs = (
+                getattr(false_response, "status_code", None) != getattr(baseline, "status_code", None)
+                or _response_excerpt(false_response) != _response_excerpt(baseline)
+            )
+    elif baseline_row and test_row and control_row:
+        true_matches = test_status == baseline_status and test_body == baseline_body
+        false_differs = test_status != baseline_status or test_body != control_body
+
+    family_error = bool(signature.search(test_body)) if test_row else False
+    family_reproduced = bool(signature.search(repro_body)) if repro_row else False
+    bypass = bool(
+        test_row
+        and control_row
+        and (
+            (test_status != baseline_status and test_status == 200)
+            or (test_body != baseline_body and test_body != control_body)
+        )
+    )
+    metadata = {
+        "injection_family": family,
+        "subtype": "boolean" if true_payload and false_payload else ("bypass" if bypass else "error"),
+        "iterations": 2,
+        "true_condition_matches_baseline": true_matches,
+        "false_condition_differs": false_differs,
+        "family_signal": family_error or family_reproduced or bypass,
+        "reproduced": bool(repro_row and (family_reproduced or repro_body == test_body)),
+        "clean_reproduction": bool(repro_row and repro_body == test_body),
+        "bypass_confirmed": bypass,
+        "fingerprint": hashlib.sha256(
+            json.dumps(
+                {role: {"status": row.get("status_code"), "body": row.get("response_excerpt", "")}
+                 for role, row in by_role.items()},
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:40],
+    }
+    return rows, metadata
+
+
+def _attach_typed_injection_evidence(
+    vulnerabilities: list[dict],
+    url: str,
+    family: str,
+    logger: Any,
+) -> list[dict]:
+    """Annotate legacy candidates with bounded evidence and safe metadata."""
+    enriched: list[dict] = []
+    for vulnerability in vulnerabilities:
+        item = dict(vulnerability)
+        try:
+            item_type = str(item.get("type") or "").lower()
+            is_post = "post" in item_type and family == "nosql"
+            rows, metadata = _typed_injection_bundle(
+                url,
+                str(item.get("parameter") or "nexus_probe"),
+                str(item.get("payload") or "NEXUS_PROBE"),
+                family,
+                test_url=str(item.get("test_url") or ""),
+                method="POST" if is_post else "GET",
+                post_data=str(item.get("payload") or "") if is_post else "",
+                true_payload=str(item.get("true_payload") or ""),
+                false_payload=str(item.get("false_payload") or ""),
+            )
+            if rows:
+                item["validation_evidence"] = rows
+            for key, value in metadata.items():
+                item[key] = value
+            item["validation_required"] = True
+            # A scanner candidate is never authoritative.  Severity reflects
+            # triage only; V2 determines whether it can be promoted.
+            item["severity"] = "HIGH" if metadata.get("bypass_confirmed") else "MEDIUM"
+        except Exception as exc:
+            if logger:
+                logger.add_log(logger.name if hasattr(logger, "name") else "Injection Scanner", "INFO", f"Typed evidence unavailable: {type(exc).__name__}")
+            item["validation_required"] = True
+        enriched.append(item)
+    return enriched
 
 
 # ==========================================
@@ -268,6 +472,13 @@ def blind_sqli_scanner(url: str, params: str = "") -> str:
         
         vulnerabilities = confirmed_vulnerabilities
 
+    vulnerabilities = _attach_typed_injection_evidence(
+        vulnerabilities,
+        url,
+        "sqli",
+        logger,
+    )
+
     result = {
         "status": "VULNERABLE" if vulnerabilities else "SAFE",
         "vulnerabilities": vulnerabilities,
@@ -384,6 +595,13 @@ def nosql_injection_scanner(url: str, params: str = "") -> str:
         except Exception:
             pass
 
+    vulnerabilities = _attach_typed_injection_evidence(
+        vulnerabilities,
+        url,
+        "nosql",
+        logger,
+    )
+
     result = {
         "status": "VULNERABLE" if vulnerabilities else "SAFE",
         "vulnerabilities": vulnerabilities,
@@ -486,6 +704,13 @@ def ldap_injection_scanner(url: str, params: str = "") -> str:
             except Exception:
                 pass
 
+    vulnerabilities = _attach_typed_injection_evidence(
+        vulnerabilities,
+        url,
+        "ldap",
+        logger,
+    )
+
     result = {
         "status": "VULNERABLE" if vulnerabilities else "SAFE",
         "vulnerabilities": vulnerabilities,
@@ -579,6 +804,13 @@ def xpath_injection_scanner(url: str, params: str = "") -> str:
                         break
             except Exception:
                 pass
+
+    vulnerabilities = _attach_typed_injection_evidence(
+        vulnerabilities,
+        url,
+        "xpath",
+        logger,
+    )
 
     result = {
         "status": "VULNERABLE" if vulnerabilities else "SAFE",

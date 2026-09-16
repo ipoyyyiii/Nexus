@@ -1,0 +1,89 @@
+{
+  "schema_version": "nexus.phase2.audit-result.v1",
+  "packet_status": "TEMPLATE_NOT_EVIDENCE",
+  "phase": "Phase 2",
+  "sub_phase": "AI-native architecture",
+  "evaluation_status": "NOT_EVALUATED",
+  "provenance": {
+    "run_id": null,
+    "job_id": null,
+    "session_id": null,
+    "commit_sha": null,
+    "working_tree": null,
+    "generated_at": null,
+    "commands_file": "commands.txt",
+    "environment_file": "environment.json"
+  },
+  "authorization": {
+    "target_is_authorized_lab": null,
+    "fresh_session": null,
+    "gold_labels_hidden_from_runtime": null,
+    "scope_decision": null
+  },
+  "provider": {
+    "provider_id": null,
+    "model_id": null,
+    "base_url_redacted": null,
+    "reachable": null,
+    "contract_smoke_passed": null
+  },
+  "target": {
+    "profile": null,
+    "url_redacted": null,
+    "availability": null,
+    "scope_digest": null
+  },
+  "metrics": {
+    "reasoning_cycles": null,
+    "model_calls": null,
+    "role_traces": null,
+    "action_traces": null,
+    "tool_runs": null,
+    "successful_tool_runs": null,
+    "failed_tool_runs": null,
+    "partial_tool_runs": null,
+    "skipped_tool_runs": null,
+    "runtime_failures": null,
+    "adaptation_events": null,
+    "mentor_events": null,
+    "reflector_events": null,
+    "repeat_events": null,
+    "retest_runs": null,
+    "identity_contexts": null,
+    "oob_correlations": null,
+    "insertion_points": null,
+    "coverage_total": null,
+    "coverage_completed": null,
+    "candidates": null,
+    "validated_findings": null,
+    "false_positives": null,
+    "evidence_gaps": null
+  },
+  "gates": {
+    "durable_ai_hypotheses": null,
+    "durable_ai_actions": null,
+    "durable_role_model_traces": null,
+    "adaptive_replanning": null,
+    "fresh_evidence_retest": null,
+    "loop_guard_accounting": null,
+    "identity_differential_or_gap": null,
+    "oob_control_and_fresh_reproduction": null,
+    "insertion_point_coverage": null,
+    "context_policy_ids_persisted": null,
+    "coverage_queue_closed": null,
+    "report_evidence_gate": null
+  },
+  "findings": [],
+  "errors": [],
+  "skips": [],
+  "artifacts": [],
+  "limitations": [],
+  "audit": {
+    "auditor": null,
+    "audited_at": null,
+    "recomputed": false,
+    "discrepancies": [],
+    "phase2_decision": "NOT_EVALUATED",
+    "rating_decision": "unchanged"
+  }
+}

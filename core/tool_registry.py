@@ -24,15 +24,18 @@ from core.redact import redact
 EXPECTED_PUBLIC_TOOL_COUNT = 103
 
 
-# The planner speaks in stable Python-like capability names, while a handful
-# of legacy tools still expose human-facing public names through @tool("...").
-# Keep the public registry unchanged and resolve those names at the execution
-# boundary instead of making every planner/consumer know both vocabularies.
+# The public registry is the model-facing vocabulary. A handful of legacy
+# callers still send Python-like names for tools that expose human-facing
+# public names through @tool("..."). Keep that compatibility explicit and
+# one-way at the boundary instead of leaking both vocabularies into planning.
 TOOL_NAME_ALIASES = {
     "recon_target": "Active Recon Target",
     "scan_sql_injection": "SQL Injection Scanner",
+    "sql_injection_scanner": "SQL Injection Scanner",
     "detect_xss_csrf": "XSS & CSRF Detector",
+    "xss_csrf_detector": "XSS & CSRF Detector",
     "scan_lfi_rfi": "LFI/RFI Scanner",
+    "lfi_rfi_scanner": "LFI/RFI Scanner",
     "test_header_injection": "Header Injection Tester",
     "enumerate_subdomains": "DNS & Subdomain Enumerator",
     "analyze_ssl_tls": "SSL/TLS Analyzer",
@@ -94,6 +97,15 @@ APPROVAL_REQUIRED_TOOL_POLICY: Dict[str, Dict[str, Any]] = {
     )
 }
 
+# The combined XSS/CSRF detector currently performs only GET requests and
+# fresh-browser observation.  The generic name heuristic sees ``csrf`` and
+# marks it as requiring cleanup, which incorrectly prevents the explicitly
+# authorized local-lab detector preapproval from being used.  Keep the
+# approval checkpoint, but describe the implemented side-effect contract
+# explicitly: the operator still authorizes the detector, while no cleanup
+# handler is needed for its current read-only probes.
+APPROVAL_REQUIRED_TOOL_POLICY["XSS & CSRF Detector"]["requires_cleanup"] = False
+
 # These tools retain an in-tool checkpoint so a non-autonomous run can pause
 # for operator review, but they are strictly GET-only.  In auto-pilot they are
 # therefore admitted as read-only capabilities; the checkpoint helper itself
@@ -132,6 +144,89 @@ IDENTITY_REQUIRED_TOOL_POLICY = {
     "postmessage_vulnerability_scanner": False,
     "asn_ip_mapper": False,
 }
+
+# Role vocabulary is maintained in a side-effect-free module so the model
+# boundary and the registry validator cannot drift.  Re-exporting the matrix
+# here keeps the canonical tool-registry API convenient for callers without
+# importing any tool implementation.
+REASONING_ROLE_SCHEMA_VERSION = "1.0"
+
+
+def get_role_tool_allowlist(role: str) -> frozenset[str]:
+    from core.reasoning_roles import get_role_tool_allowlist as _get
+
+    return _get(role)
+
+
+def validate_role_allowlist(
+    entries: Optional[Iterable["ToolCapabilityV1"]] = None,
+) -> List["RegistryIssue"]:
+    """Validate role surfaces at the same boundary as public tools.
+
+    The role module returns stable strings; this adapter turns them into the
+    registry's typed issues and adds policy checks that need capability
+    metadata (cleanup/risk) or editable YAML (local-lab auto approvals).
+    """
+
+    from core.reasoning_roles import (
+        ROLE_TOOL_ALLOWLISTS,
+        validate_role_allowlist as _validate_roles,
+    )
+
+    rows = list(entries) if entries is not None else discover_tool_registry()
+    issues: List[RegistryIssue] = []
+    role_errors = _validate_roles({
+        role: sorted(tools)
+        for role, tools in ROLE_TOOL_ALLOWLISTS.items()
+    })
+    for detail in role_errors:
+        parts = str(detail).split(":", 2)
+        role_name = parts[1] if len(parts) > 1 else ""
+        public_name = parts[2] if len(parts) > 2 and parts[0] == "unknown_tool" else ""
+        issues.append(RegistryIssue(
+            public_name=public_name,
+            kind="role_allowlist",
+            detail=str(detail),
+        ))
+
+    by_name = {str(item.public_name): item for item in rows}
+    autonomous_roles = {"recon_selector", "vuln_planner", "browser_operator"}
+    for role in autonomous_roles:
+        for public_name in sorted(ROLE_TOOL_ALLOWLISTS.get(role, ())):
+            capability = by_name.get(public_name)
+            if capability is None:
+                continue
+            if capability.requires_cleanup:
+                issues.append(RegistryIssue(
+                    public_name=public_name,
+                    kind="role_cleanup_leak",
+                    detail=f"requires_cleanup tool is exposed to autonomous role {role}",
+                ))
+
+    # Auto-approval is intentionally narrower than the union of autonomous
+    # surfaces.  Read the editable config only for validation; it never
+    # changes dispatch or grants approval here.
+    try:
+        from core.config_loader import get_config
+
+        configured = (get_config().get("authorized_local_lab_mode", {}) or {}).get(
+            "auto_approved_tools", []
+        )
+        auto_approved = {str(item).strip() for item in configured if str(item).strip()}
+        autonomous_surface = set().union(*(
+            set(ROLE_TOOL_ALLOWLISTS.get(role, ())) for role in {"vuln_planner", "browser_operator"}
+        ))
+        for public_name in sorted(auto_approved - autonomous_surface):
+            issues.append(RegistryIssue(
+                public_name=public_name,
+                kind="auto_approval_role_leak",
+                detail="auto-approved tool is outside vuln_planner/browser_operator role surfaces",
+            ))
+    except Exception:
+        # Configuration may be unavailable during import-boundary tests. The
+        # runtime authorized-lab gate still validates the exact tool again.
+        pass
+    return issues
 
 
 class ToolCapabilityV1(BaseModel):
@@ -211,6 +306,16 @@ def _infer(name: str, module: str) -> Dict[str, Any]:
         side_effect = "mutation_or_external_effect"
         requires_approval = True
         cleanup = True
+    # log/csv injection scanners only reflect payloads and probe for log-file
+    # or formula handling. They never mutate server state, so the generic
+    # "injection" cleanup inference above must not mark them cleanup-capable.
+    # The loop still admits them only through the approval-controlled path.
+    if "log_injection_scanner" in text or "csv_injection_scanner" in text:
+        cleanup = False
+        if "race" not in text and "upload" not in text and "stored" not in text:
+            risk = "medium"
+            side_effect = "approval_controlled"
+            requires_approval = True
     if any(x in text for x in ("credential", "hydra", "password")):
         risk = "critical"
         side_effect = "credential_attempt"
@@ -336,6 +441,10 @@ def validate_tool_registry(
         for public_name in sorted(declared_checkpoint_tools & registry_names):
             if public_name not in APPROVAL_REQUIRED_TOOL_POLICY:
                 issues.append(RegistryIssue(public_name=public_name, kind="checkpoint_policy_missing", detail="tool calls require_approval but has no explicit registry policy"))
+        # Role validation is part of startup/CI validation, not a separate
+        # optional diagnostic.  A typo, alias leak, cleanup-capable tool, or
+        # out-of-surface auto approval must fail before a model sees tools.
+        issues.extend(validate_role_allowlist(entries))
     return issues
 
 

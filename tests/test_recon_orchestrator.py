@@ -186,6 +186,7 @@ def test_recon_tool_arguments_are_target_scoped_and_non_mutating():
 
     assert orchestrator.tool_kwargs("SSL/TLS Analyzer", "https://fixture.local/app", "session-1") == {
         "domain": "fixture.local",
+        "port": 443,
     }
 
     post_kwargs = orchestrator.tool_kwargs(
@@ -280,7 +281,10 @@ def test_recon_budget_and_circuit_breaker_are_explicit():
         tool_resolver=lambda capability: object(),
         runner=FailedRunner(),
     )
-    result = execution_orchestrator.execute("http://fixture.local", "", selected_tools=[
+    # TLS is intentionally not applicable to an HTTP origin and therefore
+    # must not count toward the circuit-breaker attempt threshold.  Use an
+    # HTTPS fixture here so this test exercises three actual failed attempts.
+    result = execution_orchestrator.execute("https://fixture.local", "", selected_tools=[
         "SSL/TLS Analyzer",
         "DNS & Subdomain Enumerator",
         "httpx_probe",

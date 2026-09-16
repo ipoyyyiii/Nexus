@@ -89,7 +89,12 @@ exec_logger = ExecutionLogger()
 # TOOL 1: ADVANCED ACTIVE RECON (UPGRADED)
 # ==========================================
 def scan_port(ip, port):
-    """Fungsi internal for scanning port super cepat"""
+    """Fungsi internal for scanning port super cepat.
+
+    Non-default ports require the raw-network worker: the guarded socket
+    returns 13 for them without it. Report that honestly instead of a
+    misleading "closed" so the caller can skip with a typed reason.
+    """
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(0.5)
@@ -97,6 +102,8 @@ def scan_port(ip, port):
         sock.close()
         if result == 0:
             return port
+        if result == 13 and int(port) not in {80, 443}:
+            return f"raw_network_gated:{port}"
     except:
         pass
     return None
@@ -130,11 +137,25 @@ def recon_target(url: str) -> str:
         exec_logger.add_log(tool_name, "PROCESSING", "Starting port scanning (Top 10 ports)")
         common_ports = [21, 22, 80, 443, 3306, 5432, 8080, 8443, 9000, 27017]
         open_ports = []
+        gated_ports = []
         with ThreadPoolExecutor(max_workers=10) as executor:
             results = executor.map(lambda p: scan_port(ip_address if ip_address != "Failed resolve IP" else "127.0.0.1", p), common_ports)
-            open_ports = [p for p in results if p is not None]
-        
+            for value in results:
+                if value is None:
+                    continue
+                if isinstance(value, str) and value.startswith("raw_network_gated:"):
+                    gated_ports.append(int(value.split(":", 1)[1]))
+                else:
+                    open_ports.append(value)
+
         exec_logger.add_log(tool_name, "SUCCESS", f"Port scan selesai: {len(open_ports)} port terbuka", {"open_ports": open_ports})
+        raw_network_note = ""
+        if gated_ports:
+            raw_network_note = (
+                f" Ports {sorted(gated_ports)} were not probed: raw TCP needs "
+                "the raw-network worker and exact approval."
+            )
+            exec_logger.add_log(tool_name, "WARNING", f"Raw-network gated ports skipped: {sorted(gated_ports)}")
 
         # 3. HTTP Request for Headers & Body Analysis (with auth + stealth support)
         exec_logger.add_log(tool_name, "PROCESSING", "Analyzing HTTP response headers dan body")
@@ -187,7 +208,7 @@ def recon_target(url: str) -> str:
         IP Address: {ip_address}
         
         [+] INFRASTRUCTURE
-        - Open Ports (Top 10): {open_ports if open_ports else "Semua port tertutup / Filtered"}
+        - Open Ports (Top 10): {open_ports if open_ports else "Semua port tertutup / Filtered"}{raw_network_note}
         - Web Server: {server_type}
         - Tech Stack Terdeteksi: {', '.join(tech_stack) if tech_stack else "Not terdeteksi / Obfuscated"}
         
@@ -988,12 +1009,24 @@ def detect_xss_csrf(url: str) -> str:
 # TOOL 4: SSL/TLS Certificate Analyzer
 # ==========================================
 @tool("SSL/TLS Analyzer")
-def analyze_ssl_tls(domain: str) -> str:
+def analyze_ssl_tls(domain: str, port: int = 443) -> str:
     """
     Analisis SSL/TLS certificate, encryption strength, dan MITM indicators.
     """
     tool_name = "SSL/TLS Analyzer"
-    exec_logger.add_log(tool_name, "START", f"Analyzing SSL/TLS for {domain}")
+    raw_domain = str(domain or "").strip()
+    parsed_target = urlparse(
+        raw_domain if "://" in raw_domain else f"https://{raw_domain}"
+    )
+    tls_domain = (parsed_target.hostname or raw_domain).lower().rstrip(".")
+    try:
+        tls_port = int(parsed_target.port or port or 443)
+    except (TypeError, ValueError):
+        return "SSL/TLS analysis error: invalid TLS port"
+    tls_endpoint = f"https://{tls_domain}"
+    if tls_port != 443:
+        tls_endpoint += f":{tls_port}"
+    exec_logger.add_log(tool_name, "START", f"Analyzing SSL/TLS for {tls_endpoint}")
     if check_cancelled(exec_logger): return "CANCELLED: job cancelled by user."
     
     try:
@@ -1005,14 +1038,40 @@ def analyze_ssl_tls(domain: str) -> str:
         context = ssl.create_default_context()
         context.check_hostname = True
         context.verify_mode = ssl.CERT_REQUIRED
-        
-        with socket.create_connection((domain, 443), timeout=5) as sock:
-            with context.wrap_socket(sock, server_hostname=domain) as ssock:
+        certificate_verification = "verified"
+        try:
+            with socket.create_tls_connection(
+                (tls_domain, tls_port),
+                server_hostname=tls_domain,
+                context=context,
+                timeout=5,
+            ) as ssock:
+                cert = ssock.getpeercert()
+                cipher = ssock.cipher()
+        except ssl.SSLCertVerificationError as verification_error:
+            # A local benchmark commonly uses a self-signed certificate. It
+            # is still useful to inspect the negotiated TLS properties, but
+            # this fallback is restricted to the exact authorized lab by the
+            # guarded transport. It never weakens the separate HTTP request
+            # used for HSTS validation.
+            certificate_verification = f"untrusted: {verification_error.verify_message}"
+            inspection_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            inspection_context.check_hostname = False
+            inspection_context.verify_mode = ssl.CERT_NONE
+            with socket.create_tls_connection(
+                (tls_domain, tls_port),
+                server_hostname=tls_domain,
+                context=inspection_context,
+                timeout=5,
+            ) as ssock:
                 cert = ssock.getpeercert()
                 cipher = ssock.cipher()
         
         findings = {
-            "domain": domain,
+            "domain": tls_domain,
+            "port": tls_port,
+            "endpoint": tls_endpoint,
+            "certificate_verification": certificate_verification,
             "cipher_suite": cipher[0] if cipher else "Unknown",
             "protocol_version": cipher[1] if cipher else "Unknown",
             "certificate_subject": cert.get('subject', []),
@@ -1038,7 +1097,7 @@ def analyze_ssl_tls(domain: str) -> str:
         # 1. Certificate issuer mismatch
         issuer = str(cert.get('issuer', ''))
         subject = str(cert.get('subject', ''))
-        if 'Let\'s Encrypt' in issuer and domain not in subject:
+        if 'Let\'s Encrypt' in issuer and tls_domain not in subject:
             findings["vulnerabilities"].append({
                 "type": "Certificate Issuer Mismatch",
                 "severity": "High",
@@ -1088,7 +1147,7 @@ def analyze_ssl_tls(domain: str) -> str:
         try:
             from core.tool_transport import guarded_requests as requests
             rate_limiter.wait(domain)
-            resp = requests.get(f"https://{domain}", timeout=5, verify=True, allow_redirects=False)
+            resp = requests.get(tls_endpoint, timeout=5, verify=True, allow_redirects=False)
             hsts = resp.headers.get('Strict-Transport-Security', '')
             if not hsts:
                 findings["vulnerabilities"].append({

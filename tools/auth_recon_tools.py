@@ -951,7 +951,7 @@ def asn_ip_mapper(domain_or_ip: str) -> str:
     logger.add_log(tool_name, "START", f"Starting ASN mapping for {domain_or_ip}")
     if check_cancelled(logger): return "EKSEKUSI DIBATALKAN: job di-cancel oleh user."
 
-    from core.tool_transport import guarded_socket as socket
+    from core.tool_transport import guarded_dns as _guarded_dns_asn
     findings = {
         "ip_addresses": [],
         "asn_info": {},
@@ -966,7 +966,7 @@ def asn_ip_mapper(domain_or_ip: str) -> str:
     try:
         if not re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', domain_or_ip):
             # It's a domain — resolve all IPs
-            all_ips = socket.getaddrinfo(domain_or_ip, None)
+            all_ips = _guarded_dns_asn.resolver.getaddrinfo(domain_or_ip, 443)
             unique_ips = list(set(info[4][0] for info in all_ips if ':' not in info[4][0]))  # IPv4 only
             findings["ip_addresses"] = unique_ips
             target_ip = unique_ips[0] if unique_ips else domain_or_ip
@@ -1035,7 +1035,7 @@ def asn_ip_mapper(domain_or_ip: str) -> str:
     # ── 4. Reverse DNS on target IP ───────────────────────────────────────────
     logger.add_log(tool_name, "PROCESSING", "Reverse DNS lookup")
     try:
-        hostname = socket.gethostbyaddr(target_ip)
+        hostname = _guarded_dns_asn.resolver.gethostbyaddr(target_ip)
         if hostname[0] != domain_or_ip:
             findings["related_domains"].append({
                 "domain": hostname[0],

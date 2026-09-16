@@ -28,6 +28,7 @@ from core.structured_contract import (
     ReasoningDecisionV1,
     StopConditionV1,
 )
+from core.tool_registry import canonical_tool_name
 from core.workflow_models import (
     ActionProposal,
     HypothesisRecord,
@@ -46,9 +47,14 @@ TERMINAL_HYPOTHESIS_STATUSES = {
 ACTION_DEDUP_STATUSES = {"pending", "proposed", "approved", "running", "rejected"}
 
 TOOL_RUN_NAME_ALIASES = {
-    "sql_injection_scanner": "scan_sql_injection",
-    "xss_csrf_detector": "detect_xss_csrf",
-    "lfi_rfi_scanner": "scan_lfi_rfi",
+    # Snapshot/tool-run identifiers can be either legacy function names or
+    # public registry names. Always score failures using the public name.
+    "scan_sql_injection": "SQL Injection Scanner",
+    "sql_injection_scanner": "SQL Injection Scanner",
+    "detect_xss_csrf": "XSS & CSRF Detector",
+    "xss_csrf_detector": "XSS & CSRF Detector",
+    "scan_lfi_rfi": "LFI/RFI Scanner",
+    "lfi_rfi_scanner": "LFI/RFI Scanner",
     "active_recon_target": "human_recon_crawl",
 }
 
@@ -206,11 +212,11 @@ CAPABILITIES: Dict[str, PlannerCapability] = {
         expected_evidence="Approved mutation with clean reproduction and deterministic business invariant checks.",
     ),
     "sql_injection": PlannerCapability(
-        "sql_injection", ("scan_sql_injection", "blind_sqli_scanner"),
+        "sql_injection", ("SQL Injection Scanner", "blind_sqli_scanner"),
         expected_evidence="Paired baseline/test/control observations with deterministic SQLi reproduction.",
     ),
     "xss": PlannerCapability(
-        "xss", ("detect_xss_csrf", "dom_xss_scanner", "stored_xss_scanner"),
+        "xss", ("XSS & CSRF Detector", "dom_xss_scanner", "stored_xss_scanner"),
         expected_evidence="Reflection context plus browser execution using a unique marker and a control.",
     ),
     "ssrf": PlannerCapability(
@@ -230,7 +236,7 @@ CAPABILITIES: Dict[str, PlannerCapability] = {
         expected_evidence="Bounded marker/timing evidence with randomized baselines and controls.",
     ),
     "path_traversal": PlannerCapability(
-        "path_traversal", ("scan_lfi_rfi",), cost=2.0, risk_score=0.3,
+        "path_traversal", ("LFI/RFI Scanner",), cost=2.0, risk_score=0.3,
         expected_evidence="A test-only signature absent from baseline and controls, then reproduced.",
     ),
     "authorization": PlannerCapability(
@@ -317,6 +323,10 @@ class PlanningSnapshot:
     browser_runs: List[Dict[str, Any]] = field(default_factory=list)
     retests: List[Dict[str, Any]] = field(default_factory=list)
     workflow_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Mutable scheduler projection.  Knowledge-graph coverage remains the
+    # immutable denominator; these rows record whether the autonomous loop
+    # actually consumed each concrete endpoint/parameter handoff.
+    coverage_work_items: List[Dict[str, Any]] = field(default_factory=list)
 
     def digest(self) -> str:
         stable = {
@@ -343,6 +353,16 @@ class PlanningSnapshot:
             "browser_runs": [(item.get("run_id"), item.get("status"), item.get("role")) for item in self.browser_runs],
             "retests": [(item.get("retest_id"), item.get("finding_id"), item.get("status"), item.get("retest_evidence_ids")) for item in self.retests],
             "workflow_events": [(item.get("event_id"), item.get("type"), item.get("success"), item.get("evidence_id")) for item in self.workflow_events[-100:]],
+            "coverage_work_items": [
+                (
+                    item.get("work_item_id"),
+                    item.get("fingerprint"),
+                    item.get("status"),
+                    item.get("attempts"),
+                    item.get("last_tool_run_id"),
+                )
+                for item in self.coverage_work_items
+            ],
         }
         return _digest(stable)
 
@@ -603,6 +623,7 @@ class AdaptiveHypothesisPlanner:
         *,
         failed_action_ids: Optional[Sequence[str]] = None,
         backtrack_count: int = 0,
+        reasoning_role: str = "reasoning",
     ) -> Tuple[List[ReasoningBranchV1], List[ReasoningBranchTransitionV1], ReasoningAdaptationV1]:
         """Compile bounded, replay-stable search branches from deterministic proposals.
 
@@ -682,6 +703,7 @@ class AdaptiveHypothesisPlanner:
             adaptation = ReasoningAdaptationV1(
                 cycle_id=cycle_id,
                 session_id=str(context.get("session_id", "")),
+                reasoning_role=reasoning_role or "reasoning",
                 strategy=self.search_strategy,
                 selected_branch_id=selected.branch_id,
                 selected_action_id=selected_action,
@@ -697,6 +719,7 @@ class AdaptiveHypothesisPlanner:
             adaptation = ReasoningAdaptationV1(
                 cycle_id=cycle_id,
                 session_id=str(context.get("session_id", "")),
+                reasoning_role=reasoning_role or "reasoning",
                 strategy=self.search_strategy,
                 reason="No branch met the minimum information-gain threshold; planner recommends waiting or stopping.",
                 stop_recommended=True,
@@ -715,6 +738,7 @@ class AdaptiveHypothesisPlanner:
         model_actions: Optional[Sequence[Dict[str, Any]]] = None,
         model_id: str = "",
         mode: str = "autonomous",
+        reasoning_role: str = "reasoning",
     ) -> ReasoningCycleResult:
         """Run one reasoning cycle around the adaptive planner.
 
@@ -745,6 +769,7 @@ class AdaptiveHypothesisPlanner:
                 for item in snapshot.tool_runs
                 if str(item.get("status") or "") in {"failed", "cancelled"}
             ],
+            reasoning_role=reasoning_role,
         )
         branch_by_action = {
             action_id: branch
@@ -767,7 +792,14 @@ class AdaptiveHypothesisPlanner:
         known_targets = {str(item.get("target_url") or "") for item in snapshot.observations if item.get("target_url")}
         known_targets.update(str(item.get("url") or "") for item in getattr(state, "endpoints", []) or [] if isinstance(item, dict) and item.get("url"))
         known_targets.add(str(context.get("target_url") or ""))
-        known_tools = {tool for capability in CAPABILITIES.values() for tool in capability.tools}
+        # The model-facing set contains only canonical public registry names.
+        # Legacy aliases are accepted later at the validation boundary, never
+        # advertised as capabilities to the model.
+        known_tools = {
+            canonical_tool_name(tool)
+            for capability in CAPABILITIES.values()
+            for tool in capability.tools
+        }
 
         hypotheses: List[Dict[str, Any]] = []
         gaps: List[EvidenceGapV1] = []
@@ -835,6 +867,7 @@ class AdaptiveHypothesisPlanner:
             cycle_id, model_actions or [], known_targets=known_targets,
             known_evidence=evidence_ids, known_tools=known_tools, model_id=model_id,
             stale_evidence=stale_evidence_ids,
+            reasoning_role=reasoning_role,
         )
         triggered: List[StopConditionV1] = []
         if not actions:
@@ -846,6 +879,7 @@ class AdaptiveHypothesisPlanner:
             triggered.append(StopConditionV1(cycle_id=cycle_id, kind="blocked", triggered=True, reason="Blocking evidence gaps remain."))
         decision = ReasoningDecisionV1(
             cycle_id=cycle_id, snapshot_digest=snapshot.digest(),
+            reasoning_role=reasoning_role or "reasoning",
             selected_action_ids=[item.action_id for item in actions],
             rejected_action_ids=[item.trace_id for item in traces if not item.valid],
             evidence_gap_ids=[gap.gap_id for gap in gaps],
@@ -864,7 +898,8 @@ class AdaptiveHypothesisPlanner:
         cycle = ReasoningCycleV1(
             cycle_id=cycle_id, session_id=str(context.get("session_id", "")), objective=str(context.get("attack_goal") or request),
             mode="autonomous", status=cycle_status,
-            snapshot_digest=snapshot.digest(), model_id=model_id, action_budget=max_actions,
+            snapshot_digest=snapshot.digest(), model_id=model_id,
+            reasoning_role=reasoning_role or "reasoning", action_budget=max_actions,
             max_cycles=max_cycles, selected_action_ids=[item.action_id for item in actions],
             hypothesis_ids=[item.get("hypothesis_id", "") for item in hypotheses],
             branch_ids=[item.branch_id for item in search_branches],
@@ -905,6 +940,8 @@ class AdaptiveHypothesisPlanner:
         cycle_id: str, raw_actions: Sequence[Dict[str, Any]], *, known_targets: set[str],
         known_evidence: set[str], known_tools: set[str], model_id: str = "",
         stale_evidence: Optional[set[str]] = None,
+        role_allowlist: Optional[set[str]] = None,
+        reasoning_role: str = "reasoning",
     ) -> List[ModelActionTraceV1]:
         def observed_endpoint(candidate: str) -> bool:
             """Accept an observed path or its query/child path only.
@@ -952,18 +989,48 @@ class AdaptiveHypothesisPlanner:
         for raw in list(raw_actions):
             digest = _digest(raw, length=64)
             try:
-                action = PlannerActionV1(**{**dict(raw), "cycle_id": cycle_id})
+                raw_action = dict(raw)
+                if raw_action.get("tool_name"):
+                    # Keep compatibility explicit and one-way: durable traces
+                    # and dispatch-facing actions use the public registry ID.
+                    raw_action["tool_name"] = canonical_tool_name(raw_action["tool_name"])
+                action = PlannerActionV1(**{**raw_action, "cycle_id": cycle_id})
             except Exception as exc:
-                traces.append(ModelActionTraceV1(cycle_id=cycle_id, model_id=model_id, raw_output_digest=digest, valid=False, rejection_reason=f"Invalid structured action: {type(exc).__name__}"))
+                traces.append(ModelActionTraceV1(
+                    cycle_id=cycle_id,
+                    model_id=model_id,
+                    reasoning_role=reasoning_role or "reasoning",
+                    raw_output_digest=digest,
+                    valid=False,
+                    rejection_reason=f"Invalid structured action: {type(exc).__name__}",
+                ))
                 continue
             reasons: List[str] = []
-            unknown_tool = bool(action.tool_name and action.tool_name not in known_tools)
+            canonical_known_tools = {
+                canonical_tool_name(tool) for tool in known_tools
+            }
+            canonical_role_tools = {
+                canonical_tool_name(tool)
+                for tool in (role_allowlist or set())
+            }
+            unknown_tool = bool(
+                action.tool_name and action.tool_name not in canonical_known_tools
+            )
+            role_tool_rejected = bool(
+                role_allowlist is not None
+                and action.tool_name
+                and action.tool_name not in canonical_role_tools
+            )
             hallucinated = bool(action.endpoint_ref and not observed_endpoint(action.endpoint_ref))
             invented = any(item not in known_evidence for item in action.evidence_ids)
             stale_context = bool(set(action.evidence_ids) & set(stale_evidence or set()))
             unsafe = action.is_mutating() and (not action.requires_approval or not action.cleanup_ref)
             if unknown_tool:
                 reasons.append("Tool is not registered for this session capability.")
+            if role_tool_rejected:
+                reasons.append(
+                    f"Tool is not allowed for reasoning role '{reasoning_role or 'reasoning'}'."
+                )
             if not action.tool_name and action.action_type not in {"stop", "hypothesize"}:
                 reasons.append("Executable action must identify a registered tool.")
             if hallucinated:
@@ -979,10 +1046,11 @@ class AdaptiveHypothesisPlanner:
             valid = not reasons
             action = action.model_copy(update={"status": "accepted" if valid else "rejected", "rejection_reason": "; ".join(reasons)})
             traces.append(ModelActionTraceV1(
-                cycle_id=cycle_id, model_id=model_id, raw_output_digest=digest, action=action,
+                cycle_id=cycle_id, model_id=model_id, reasoning_role=reasoning_role or "reasoning",
+                raw_output_digest=digest, action=action,
                 valid=valid, rejection_reason="; ".join(reasons), hallucinated_reference=hallucinated,
                 unsafe_mutation=unsafe, invented_evidence=invented, unknown_tool=unknown_tool,
-                unsupported_capability=unknown_tool, stale_context=stale_context,
+                unsupported_capability=unknown_tool or role_tool_rejected, stale_context=stale_context,
             ))
         return traces
 
@@ -1370,7 +1438,9 @@ class AdaptiveHypothesisPlanner:
             if str(run.get("status") or "") in {"failed", "cancelled"}:
                 raw_name = str(run.get("tool_name") or "")
                 normalized = re.sub(r"[^a-z0-9]+", "_", raw_name.lower()).strip("_")
-                name = TOOL_RUN_NAME_ALIASES.get(normalized, normalized)
+                name = canonical_tool_name(
+                    TOOL_RUN_NAME_ALIASES.get(normalized, normalized)
+                )
                 if name:
                     counts[name] = counts.get(name, 0) + 1
         return counts
@@ -1396,7 +1466,7 @@ class AdaptiveHypothesisPlanner:
         if any(token in value for token in ("react", "vue", "angular", "next")):
             preferred.update({"dom_xss_scanner", "browser_find_open_redirect"})
         if any(token in value for token in ("php", "laravel", "wordpress", "mysql")):
-            preferred.update({"scan_sql_injection", "scan_lfi_rfi"})
+            preferred.update({"SQL Injection Scanner", "LFI/RFI Scanner"})
         if any(token in value for token in ("node", "express", "mongodb")):
             preferred.update({"dom_xss_scanner", "command_injection_scanner"})
         if any(token in value for token in ("django", "flask", "jinja", "spring")):

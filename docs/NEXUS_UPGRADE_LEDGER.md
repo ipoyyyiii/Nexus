@@ -1454,3 +1454,659 @@ OWASP Benchmark acceptance.
 - Full regression: **409 passed, 9 warnings**.
 - No provider or target was run. **Rating unchanged**; this maintenance work
   improves reviewability and does not claim a capability increase.
+
+## KAGGLE-QWEN-PROVIDER-2026-09-08
+
+**Type:** provider integration / reproducibility
+**Scope:** external local-model provider; no backend runtime change
+
+Added `scripts/kaggle_qwen_provider.py` as the canonical Kaggle setup source.
+It contains four ordered notebook sections: secrets/GPU/dependency bootstrap,
+Qwen GGUF loading, the OpenAI-compatible Nexus provider with dynamic executable
+contract validation and AI-only semantic retries, and the foreground heartbeat.
+The provider supports both synchronous completion and SSE streaming, while the
+Nexus gateway remains the authority for final parsing, scope, evidence, and
+validation.
+
+Python compilation and `git diff --check` passed. No Kaggle GPU or live target
+was run; **rating unchanged** until provider preflight and live Phase 1F
+acceptance are successful.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-QWEN-2026-09-08-RUN2
+
+**Type:** live acceptance / failed gate with partial progress
+**Scope:** Phase 1 — AI-native architecture; Execution Foundation 1F
+
+### Evidence
+
+- Target: authorized local OWASP Benchmark bridge at
+  `http://host.docker.internal:8446/benchmark`.
+- Session: `46600f4f-eb66-4747-898b-05a428eff217`.
+- Job: `0208c85b-3f6f-4f55-8956-db3a19c14ead`.
+- API/worker readiness, provider health/models, executable contract smoke, and
+  target reachability passed.
+- `ai_recon` succeeded with two model-selected actions; `httpx_probe` produced
+  an authoritative successful run. Recon and analysis phase markers persisted.
+- Durable totals: 3 reasoning cycles, 4 model calls, 2 authoritative tool
+  runs, 2 model action traces, 0 candidates, 0 validated findings.
+- Report: blocked / `review_required`, quality score `0.3333`; Markdown export
+  HTTP 200.
+
+### Failure and decision
+
+The canonical `ai_reason` cycle timed out twice at the effective 180-second
+watchdog. Both failed calls had zero output bytes and ended as
+`all_ai_providers_failed`. The advisory assessment then stopped with
+`no_available_capabilities` because analysis had not completed. The zero
+findings are inconclusive, not evidence that the benchmark is clean.
+
+**1F remains failed; rating unchanged.** The previous recon-contract gap is
+closed in live use. The next fix must reconcile the effective timeout/config
+path with phase-aware analysis budgets and improve/verify large analysis
+prompt inference, then repeat this exact live protocol.
+
+## PHASE1-EXECUTION-FOUNDATION-PROVIDER-DIAGNOSTICS-2026-09-08
+
+**Type:** live diagnosis plus provider-source hardening
+**Scope:** Phase 1 — AI-native architecture — Execution Foundation 1F
+
+### Implemented in Nexus
+
+- Added exact successful tool/input duplicate detection and an explicit
+  `no_information_gain` stop reason.
+- Preserved explicit local model IDs so Qwen cannot silently route to a stale
+  OpenRouter model entry.
+- Made configured local notebook transport synchronous by default; real SSE is
+  opt-in through `NEXUS_LOCAL_LLM_STREAMING`.
+
+### Implemented in provider source
+
+- Added configurable `NEXUS_PROVIDER_PLAN_MAX_TOKENS` (default 1024),
+  `NEXUS_PROVIDER_MAX_REASONING_ATTEMPTS` (default 2), and
+  `NEXUS_PROVIDER_MAX_MODEL_VARIANTS` (default 6).
+- Kept all retries AI-based; no deterministic action or fabricated evidence is
+  created.
+- Prefer thinking-disabled structured output on compatible llama.cpp variants,
+  and expose effective provider controls through `/health`.
+
+### Verification and live evidence
+
+- Full regression: **411 passed, 9 warnings**; compile, YAML, and diff checks
+  passed.
+- Live diagnosis closed two Nexus-side blockers in sequence: wrong OpenRouter
+  routing, then unsupported local streaming assumption.
+- The next sync run reached the local Qwen provider but received
+  `InternalServerError` after about 307.6 seconds with zero output bytes and no
+  tool run.
+
+### Decision
+
+The remaining blocker is provider/model-side Qwen inference for the larger
+analysis prompt. **Phase 1F remains failed and the rating is unchanged.** A
+fresh provider deployment from the updated script is required before the next
+live acceptance; `/models` or health alone is not sufficient.
+
+## PHASE1-EXECUTION-FOUNDATION-PROVIDER-COMPATIBILITY-2026-09-09
+
+**Type:** provider compatibility hardening
+**Scope:** Kaggle llama.cpp structured-output invocation
+
+Cell 3 showed that variant 1, which included `chat_template_kwargs`, was
+rejected with `TypeError`, while the executable JSON smoke test still passed.
+The provider now caches that capability result, avoids repeating the known
+unsupported variant, and reports `chat_template_kwargs_supported` through
+`/health`. Grammar/JSON enforcement remains AI-based; no deterministic action
+or fabricated evidence was added.
+
+Python compilation, YAML parsing, and `git diff --check` passed. This is not a
+live Phase 1F improvement until the updated script is deployed in a fresh
+Kaggle runtime. Rating remains unchanged.
+
+## Live acceptance rerun — Phase 1 Execution Foundation — 2026-09-13
+
+**Status:** `live-tested` / `partial`; rating `unchanged`
+
+**Scope:** AI-only foundation acceptance against the authorized local OWASP
+Benchmark bridge at `https://host.docker.internal:8444/benchmark/`. This was
+not a full pentest or vulnerability-detection evaluation.
+
+**Verification:** 411 full container regression tests passed with 9 existing
+warnings; live/readiness endpoints returned 200; local provider health,
+models, and executable completion preflight returned 200.
+
+**Live evidence:**
+
+- Forced read-only `httpx_probe`: succeeded.
+- Unconstrained AI selection: one reasoning cycle persisted, but the model
+  selected optional `Active Recon Target`; the dispatch was typed-skipped with
+  `recon_raw_network_disabled` / `raw_network_disabled`.
+- Constrained AI selection: session
+  `bdd862a6-745c-4570-868a-a501df6dee15`, job
+  `1432df1c-f120-4e29-9f18-309497a55bd7`, tool run
+  `run_560690e0030c483496c7d1f3e3427eba`; one model call, one reasoning cycle,
+  one model action trace, accepted action, and successful `httpx_probe`.
+
+**Decision:** AI-to-dispatch foundation behavior is live-proven for the
+exercised read-only path. The overall Phase 1 gate remains partial because
+recovery/cancellation/evidence acceptance was not re-run in this short test
+and the unconstrained capability selection needs a policy-aware test. Zero
+findings were not interpreted as target cleanliness. No rating increase.
+
+## Post-fix live attempt — provider endpoint unavailable — 2026-09-13
+
+**Status:** `blocked` / `unproven`; rating `unchanged`
+
+The policy-aware recon capability filtering patch was rebuilt into the API and
+worker. Focused tests passed (50) and the full container regression passed (411
+with 9 existing warnings). The subsequent AI-only live acceptance attempt
+could not reach model action selection because the container's configured local
+provider endpoint (`6598-35-221-56-51.ngrok-free.app`) returned HTTP 404 for
+health, models, and completion.
+
+Durable evidence recorded `NotFoundError`, zero output bytes, zero selected
+actions, and zero tool runs. This run cannot evaluate the new filtering logic.
+It is an external provider URL availability blocker, not a vulnerability result
+and not a rating change. Redeploy the provider, update
+`NEXUS_LOCAL_LLM_BASE_URL`, recreate API/worker, pass provider preflight, then
+repeat the unconstrained AI recon acceptance.
+
+## PHASE1-EXECUTION-FOUNDATION-AI-DISPATCH-2026-09-13-RERUN
+
+**Type:** live acceptance / partial pass for the changed path
+**Scope:** Phase 1 — Execution Foundation / policy-aware AI recon dispatch
+**Target:** authorized local OWASP Benchmark bridge at
+`https://host.docker.internal:8444/benchmark/`
+**Provider:** updated local Qwen endpoint; synchronous transport; AI-only
+(`deterministic_fallback=false`)
+
+Evidence: session `739ad5b0-ec51-4dd6-9aa8-43117b8521d0`, job
+`2dd940e7-197b-4f73-bdc0-b3f27717e3a2`, cycle
+`ai_recon_2dd940e7-197b-4f73-bdc0-b3f27717e3a2`, model action trace
+`mtrace_5c885f92553b4830bdb246f71ecd0e6f`, and tool run
+`run_2533886dc0934364b99c8023dddbca98`.
+
+The provider preflight passed. AI selected the eligible `httpx_probe`; the
+action linked to `h1` was admitted, dispatched, and completed with target HTTP
+200. No private-IP or raw-network policy rejection occurred.
+
+The updated provider and policy-aware filtering are live-proven for this
+bounded read-only case. The complete 1A–1F acceptance remains **not passed**:
+recovery/cancellation, dynamic multi-action proof, validation/evidence
+acceptance, and report readiness were not exercised. Rating unchanged; zero
+findings are inconclusive.
+
+## PHASE1-EXECUTION-FOUNDATION-1F-FULL-RUN-2026-09-13
+
+- Scope: full AI-only Phase 1F acceptance against the authorized local OWASP
+  Benchmark bridge.
+- Evidence: session `6ac53422-90a3-4218-9c9f-850de87f39f9`; job
+  `25609f6e-8d90-4b29-8111-bee6ac5ea436`.
+- Provider preflight: passed; Qwen endpoint reachable; deterministic fallback
+  disabled.
+- Runtime: 807.5 seconds; 22 reasoning cycles (21 succeeded, 1 failed after
+  operator cancellation); 19 tool runs (7 succeeded, 12 cancelled).
+- Observed tools: HTTPX probe, SQL injection scanner, LFI/RFI scanner, header
+  injection tester, SSL/TLS analyzer, and directory bruteforce scanner.
+- Durable outcome: job `error`, `phase execution failed: analis`; 0
+  candidates; 0 validated findings; report `review_required`, quality
+  `0.3333`.
+- Root causes exposed: directory-bruteforce approval heuristic falsely blocks
+  a local-lab read-only capability; analysis advertises an API tester whose
+  `api_url` input cannot be safely bound; SSL/TLS wraps a network error in a
+  success-shaped result; planner branch termination after repeated rejection
+  is insufficient.
+- Safety action: cancelled the run after repeated rejected directory
+  bruteforce selections to prevent runaway execution. The final cancellation
+  error is not evidence of provider instability.
+- Decision: full 1F failed/not passed; rating unchanged; zero findings are
+  inconclusive.
+
+## PHASE1-EXECUTION-FOUNDATION-CROSS-LAYER-AUDIT-2026-09-13
+
+- Type: read-only architecture and execution-contract audit; no provider or
+  target was run.
+- Scope: model output -> planner -> public tool registry -> input binder ->
+  local-lab policy -> structured runner -> worker/recovery ->
+  validation/evidence -> report gate.
+- Static evidence: 411 tests passed with 9 existing warnings; compileall
+  passed; 103/103 registered tools audited without registry duplicates or
+  missing entries.
+- Decision: cross-layer gate **failed** despite the deterministic suite being
+  green; live 1F remains blocked and rating is unchanged.
+- Findings: three planner/public-registry naming mismatches; capability
+  advertisements lack required-input/precondition metadata and expose
+  unbindable generic actions; multiple legacy error strings normalize as
+  successful observations; the directory-bruteforce approval heuristic
+  falsely rejects the configured local-lab read-only capability; rejected or
+  unbindable actions can repeat because their signatures are not suppressed;
+  and `run_phase1` returns success after recording a phase exception.
+- Required order before live testing: canonical capability IDs, executable
+  input/precondition descriptors and filtering, typed legacy-failure
+  normalization, rejection-loop termination/backtracking, explicit phase
+  failure propagation, static regression, provider preflight, then full 1F.
+
+## PHASE1-EXECUTION-FOUNDATION-SIX-GAP-FIX-2026-09-13
+
+- Scope: six cross-layer execution-foundation gaps identified by the
+  read-only audit.
+- Changes: canonical planner/registry vocabulary; state-aware capability input
+  contracts and preconditions; typed legacy failure normalization; precise
+  local-lab brute-force classification; terminal suppression of repeated
+  rejected/unbindable actions; explicit Phase 1 failure propagation.
+- Files: `core/tool_registry.py`, `core/adaptive_planner.py`,
+  `core/autonomous_web_pentest.py`, `core/authorized_lab_mode.py`,
+  `core/structured_contract.py`, `core/interactive_flow.py`, `api.py`, plus
+  focused regression tests.
+- Verification: focused **85 passed**; full **424 passed** with 9 existing
+  report-export deprecation warnings; compileall, Compose, YAML, registry, and
+  diff checks passed; 103 registry entries and 0 registry issues.
+- Runtime: API/worker images rebuilt and recreated healthy. No provider or
+  target was run in this pass.
+- Decision: code/contract gate **passed**; live 1F **not proven**; rating
+  unchanged. Provider preflight and full live acceptance remain the next gate.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-2026-09-13
+
+- Type: real AI-only live acceptance against the authorized local OWASP
+  Benchmark; fail-closed.
+- Session: `a88adce6-1fcd-4c38-bd28-35c1214ffe78`.
+- Job: `3e3c5221-bf35-43a7-9ab2-acf0eece32e6`.
+- Target: `http://host.docker.internal:8446/benchmark/`, a temporary
+  host-local HTTP bridge to the running Benchmark HTTPS container. Bridge
+  stopped after the run.
+- Provider: configured local Qwen provider, model id `dolphin3-cyber`.
+- Result: job `error`; canonical phase `analis` returned `partial`.
+- Runtime: 2408.713588 seconds; 49 reasoning cycles (48 succeeded, 1 failed
+  with `all_ai_providers_failed`); 57 tool runs (54 succeeded, 3 failed).
+- Tools exercised: browser surface extraction, HTTPX, web crawler, SQLi,
+  LFI/RFI, header injection, LDAP, XPath, API security, and SSL/TLS.
+- Findings: 15 candidates, all `inconclusive`; 0 validated findings; 48 open
+  baseline evidence gaps; 0 report claims.
+- Report gate: quality `0.3333`, claim grounding `0.0`, validated evidence
+  rate `0.0`, redaction passed; markdown/export returned `409
+  report_not_ready`.
+- Failure detail: final provider failure was persisted only as
+  `all_ai_providers_failed`; post-run provider `/models` and executable
+  completion both returned `200`, so the exact transient cause is unresolved.
+- Additional observed gaps: `/execution/trace` contained only the initial
+  recon phase with zero cycles/actions despite durable cycle/tool-run rows;
+  candidate evidence IDs were only in metadata and validation rows were not
+  linked. SSL/TLS failures were caused by applying TLS analysis to the HTTP
+  bridge and were recorded as failures.
+- Decision: Phase 1F **failed/not passed**; rating unchanged. Zero findings
+  are inconclusive and do not imply the Benchmark is clean.
+
+## Execution-foundation code gate — 2026-09-13
+
+- Scope: close the six audited execution-foundation gaps and the follow-up
+  integrity defects found by the prior live run.
+- Changes: canonical planner/registry names; bindable capability inputs and
+  preconditions; typed legacy failure normalization; precise local-lab
+  directory approval; terminal suppression for repeated rejected actions;
+  explicit phase-failure propagation; durable execution-trace projection;
+  candidate/evidence/validation FK readback; TLS applicability handling; and
+  report/export artifact gates.
+- Verification: focused execution-foundation/report suite **80 passed**;
+  full regression **452 passed** in an isolated 4 GB runner; 9 existing
+  `fpdf2` deprecation warnings remain. Compileall, Compose validation, and
+  `git diff --check` passed.
+- Runtime: final backend and worker images were rebuilt and recreated; both
+  are healthy. `/health/live` and `/health/ready` returned `200`, with all
+  readiness checks `ok`.
+- Note: the 1 GB service test runner exited `137` under full-suite memory
+  pressure; the isolated 4 GB run completed successfully. This does not
+  change the production service memory limits.
+- Decision: code gate passed; no provider or target was started in this gate.
+  Phase 1F live acceptance remains pending and the rating is unchanged.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-QWEN-RERUN-2026-09-13
+
+- Type: real AI-only live acceptance; authorized local OWASP Benchmark;
+  temporary HTTP bridge used for browser/tool compatibility and stopped after
+  completion.
+- Session: `4915176c-b445-4e84-bd0d-435677b59364`.
+- Job: `893224e2-5533-4bde-ae2f-9d1835a28775`.
+- Provider: configured local Qwen/HauhauCS endpoint, model id
+  `dolphin3-cyber`; synchronous transport; deterministic fallback disabled.
+- Result: job `done` / `Complete`; duration `2522.236908` seconds; job error
+  count `0`.
+- AI evidence: `13` reasoning cycles, `13` model calls, and `13` reasoning
+  model calls, all succeeded; `27` model-action traces; `27` actions; dispatch
+  outcomes `17 completed`, `2 accepted`, `8 blocked`.
+- Tool evidence: `28` session tool-runs, all succeeded; HTTPX `1`, browser
+  surface `11`, SQLi `7`, LFI/RFI `7`, and two phase-marker rows. No
+  `private_ip_rejected`, provider, TLS, or typed tool failure occurred on the
+  bridge rerun.
+- Integrity evidence: execution trace `complete`, empty integrity/query error
+  lists, candidate projection `ok`; `28` observations; `12` open evidence
+  gaps.
+- Findings/report: `0` candidates, `0` validation runs, `0` validated findings;
+  report artifact `complete` but `review_required`, quality `0.3333`, claim
+  grounding `0.0`, validated evidence rate `0.0`, redaction passed; report.md
+  and markdown export both HTTP `200`.
+- Decision: execution-foundation path is live-proven for the exercised
+  transport/AI/trace/report contracts, but complete Phase 1F remains
+  **not proven** because no candidate was produced and the candidate-validation
+  path was not exercised. Zero findings do not imply a clean target; rating
+  unchanged.
+
+### Post-run diagnosis — zero-candidate root cause
+
+- The Benchmark index was reachable and a raw read-only check found 11 category
+  anchors; the first browser extraction agreed. Category pages were also
+  extracted with 59–100 testcase links.
+- The AI planner nevertheless retained a generic `h1` and repeatedly ran
+  root-level SQLi/LFI/RFI actions. It did not close discovered category/testcase
+  URLs into endpoint/parameter-specific hypotheses.
+- SQLi returned `SAFE`; LFI returned no LFI findings; RFI `200` canary warnings
+  lacked remote-content/OOB proof, so deterministic validation correctly did not
+  promote them.
+- XSS/CSRF and command-injection proposals remained blocked by the available
+  approval/precondition path. The final command-injection rejection was
+  `capability requires explicit approval`.
+- Later root browser observations reported 0 links despite the initial 11,
+  exposing a recon actionability/reproducibility inconsistency.
+
+Conclusion: zero candidates came from missing Benchmark testcase traversal and
+recon-to-hypothesis/action closure, compounded by repetitive low-information
+AI selections—not from candidate projection loss. Candidate projection was
+`ok`; zero findings remain inconclusive and rating stays unchanged.
+
+## PHASE1-EXECUTION-FOUNDATION-COVERAGE-HANDOFF-CODE-GATE-2026-09-14
+
+- Scope: close the recon-to-action coverage gap found in the latest real Qwen
+  run while preserving AI-only planning and deterministic validation.
+- Root cause addressed: concrete recon surface was persisted, but there was no
+  durable target-scoped work queue requiring category/testcase/endpoint surface
+  to become actionable hypotheses and exact executable bindings.
+- Changes: durable `CoverageWorkQueue`; recovery from endpoints, coverage,
+  request templates, attack-surface nodes, browser observations, and nested
+  locators; exact AI `endpoint_ref` binding; controller-side queue IDs and
+  lifecycle/outcome persistence; retry/requeue/terminal accounting; acceptance
+  metrics for unresolved and unaccounted work; synchronized Kaggle provider
+  contract and executable smoke test.
+- Verification: focused suite **70 passed**; full regression **461 passed**;
+  9 existing `fpdf2` deprecation warnings; compileall, Compose config, and
+  `git diff --check` passed; backend and worker Docker images built
+  successfully.
+- Live boundary: no provider or target was run in this code gate. Phase 1F
+  remains pending live acceptance and rating unchanged.
+- Known limits: this validates execution-foundation handoff mechanics, not
+  vulnerability detection/recall, authenticated or business-logic chains,
+  exploitation/impact, or hidden-label comparison.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-DIRECT-BENCHMARK-2026-09-14
+
+- Type: real AI-only live acceptance; authorized local OWASP Benchmark; direct
+  HTTPS container endpoint used because the configured `8446` bridge was not
+  listening.
+- Preflight: local provider `/models` HTTP `200`; direct Benchmark endpoint
+  HTTP `200` from both host and API container; Docker API and worker healthy.
+- First job `0d7ac8c0-07ea-4628-814c-e796b8abbd03` was rejected because the
+  submission had no session scope context. It is recorded as a procedure
+  failure, not a product acceptance result.
+- Officially scoped rerun: session
+  `29bed80a-8700-4d6f-bf85-66639fa4d50d`; job
+  `7ed4dca7-7770-4995-bc7a-7834d34d094a`; `authorization_confirmed=true`,
+  explicit private allow rule, `full` preset, autopilot.
+- Result: job `error`; `47.698725` seconds; `3` tool errors; canonical recon
+  status `partial`; analysis and validation were not entered.
+- AI evidence: `1` reasoning cycle and `1` model call succeeded; `1` valid
+  model action was persisted and selected `SSL/TLS Analyzer`.
+- Tool evidence: the same SSL/TLS action was retried three times and each
+  attempt returned `legacy_tool_transport_error` with
+  `[Errno 101] Network is unreachable`. Candidate projection was `ok`.
+- Findings/report: `0` candidates, `0` validation runs, `0` validated findings;
+  report artifact `complete`, `review_required`, quality `0.3333`, claim
+  grounding `0.0`. Zero findings are inconclusive.
+- Diagnosis: `tools/custom_tools.py` sends the legacy analyzer to port `443`
+  via raw `socket.create_connection`, while the authorized Benchmark is on
+  `8444`. The AI provider was reachable and produced a valid action; this is
+  a local HTTPS capability/transport mismatch plus fail-closed recon
+  termination, not evidence of a clean target.
+- Decision: Phase 1F **not passed**; rating unchanged. Fix port-aware local TLS
+  execution or remove the incompatible legacy capability from the AI contract,
+  then rerun the acceptance.
+
+## PHASE1-EXECUTION-FOUNDATION-OUTCOME-REDUCTION-CODE-GATE-2026-09-14
+
+- Type: code gate | execution outcome and acceptance separation.
+- Scope: optional tool/phase gaps, hard integrity failures, explicit recovery
+  lineage, durable Phase 1F acceptance, and workflow-action finalization.
+- Implementation: added the pure `core/execution_outcome.py` reducer; made
+  `completed_with_gaps` inspectable without treating it as accepted; kept
+  provider/control-plane/persistence failures fail-closed; required recovery
+  parent run, target, tool, and session identity to match; routed acceptance
+  persistence through the worker repository; finalized dispatched actions for
+  partial jobs; retained coverage queue and evidence/report gates.
+- Verification: focused **43 passed**; full regression **493 passed**; 9
+  existing `fpdf2` deprecation warnings; compileall, YAML, Compose config, and
+  `git diff --check` passed; API and worker Docker builds passed.
+- Live boundary: no provider or target was executed in this code gate. Phase
+  1F remains pending fresh authorized live acceptance; rating unchanged.
+- Known limitations: this proves execution and accounting mechanics only. It
+  does not prove vulnerability recall, candidate/validation recall,
+  authenticated or business-logic coverage, exploitation/impact, or hidden
+  ground-truth accuracy.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-FULL-DIRECT-BENCHMARK-2026-09-14
+
+- Type: authorized AI-only live acceptance; full preset; deterministic
+  fallback disabled.
+- Session/job: `406cad07-bc26-499b-a419-86b07b5bc3f6` /
+  `2c448c64-d685-4ffc-8383-4e76b122f087`.
+- Target: direct allowlisted HTTPS Benchmark endpoint on port `8444`; the
+  configured `8446` bridge was unavailable. Provider `/models` and completion
+  preflight returned HTTP `200`.
+- Result: job `partial`, acceptance `fail`, with no hard tool errors. Durable
+  evidence: 15 successful AI reasoning cycles/model calls, 16 model-action
+  traces, 13 successful tool-runs, and complete trace projection.
+- Exercised tools: `httpx_probe`, port-aware `SSL/TLS Analyzer`, browser surface
+  extraction, and `API Security Tester` on a concrete testcase.
+- Candidates: 3 (`Missing Rate Limiting`, `Missing Authentication`,
+  `Self-Signed Certificate`); all `inconclusive`; 0 validated findings.
+  Validation rows existed, but all had `canonical_validation=false` and no
+  canonical validation trace.
+- Acceptance failures: recovery fixture/link absent; coverage queue had 270
+  items with 269 unresolved/queued; 12 repeated command-injection proposals
+  were blocked by approval requirements; 15 evidence-link gaps remained open;
+  report was `review_required` with quality `0.3333` and grounding `0.0`.
+- Consistency issue: generic coverage readback showed 164 tested rows while
+  the acceptance queue still showed 269 unresolved items. Queue state is the
+  authoritative gate until this mismatch is resolved.
+- Decision: Phase 1F **not passed**; rating unchanged. Provider reachability
+  and execution-foundation mechanics improved, but coverage closure and
+  grounded canonical validation are still unproven.
+
+## PHASE1-EXECUTION-FOUNDATION-BLOCKER-CLOSURE-CODE-GATE-2026-09-15
+
+- Type: code gate only; live provider and target explicitly not run.
+- Root causes addressed: queue status/count mismatch; pre-dispatch rejection
+  invisibility; repeated approval-blocked proposal spin; and recovery gate
+  incorrectly requiring a recovery fixture when no retryable failure occurred.
+- Implementation: separated `unaccounted` from unresolved debt; persisted
+  dispatch-rejection diagnostics on the target-scoped queue; fed rejection
+  class/reason/signature into the next AI context; allowed one bounded replan
+  after a new rejection and stopped on a repeated identical suppression; made
+  the recovery acceptance check not-applicable when no retryable failure exists.
+- Validation: **73 targeted tests passed**; **497 full-regression tests
+  passed**; 9 existing `fpdf2` deprecation warnings; Python compile, YAML
+  parsing, `docker compose config`, `docker compose build
+  pentest-ai-backend nexus-worker`, and `git diff --check` passed.
+- Live boundary: Phase 1F remains pending. This code gate does not prove queue
+  closure, canonical candidate validation, report readiness, vulnerability
+  recall, or a clean target. Rating unchanged.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-DIRECT-BENCHMARK-2026-09-15
+
+- Type: authorized live acceptance attempt; full preset; AI-first; deterministic
+  fallback disabled.
+- Session/job: `b93cdbda-3fc7-4a52-b63d-74d459687ca2` /
+  `267aba7e-2270-4566-bfc6-4717ec7d8391`.
+- Target: direct `https://host.docker.internal:8444/benchmark/`; configured
+  `8446` bridge unavailable. Direct target returned HTTP `200` from the
+  available local Benchmark service.
+- Provider: local provider was reachable; `47` durable model calls used model
+  `dolphin3-cyber`; no deterministic planner fallback was used.
+- Outcome: cancelled after a confirmed no-progress loop. The controller
+  recorded `47` reasoning cycles, `46` model-action traces, `46` dispatch
+  outcomes, and `47` tool runs. One tool run was only the `phase:recon`
+  narrative; `46` tool runs failed with `private_ip_rejected`.
+- Candidates/validation: `0` candidates, `0` validation runs, `0` validation
+  checks, `0` validation traces, and `0` acceptance events. Trace integrity was
+  complete and candidate projection was OK. The result is inconclusive, not a
+  clean-target result.
+- Report: unavailable by design for the cancelled status (`409
+  report_not_ready`).
+- Root cause: the local-lab authorization did not propagate to the safety-kernel
+  boundary for `host.docker.internal` (`local_lab_bounds_applied=false`), so
+  real tools were rejected before producing evidence. The AI model was
+  participating; provider contract failure was not the blocker here.
+- Additional code signal: repeated terminal non-retryable tool failures still
+  allowed the AI loop to select further actions, demonstrating that the
+  no-progress stop path is incomplete for this failure path.
+
+Decision: Phase 1F **not passed**; rating unchanged. This is evidence of
+durable AI participation and typed failure accounting, not evidence of
+vulnerability absence or successful coverage.
+
+## PHASE1-SCOPE-PROPAGATION-UNIFICATION-P0-CODE-GATE-2026-09-15
+
+- Type: code gate only; live provider and target explicitly not run. Docker
+  image built (`nexus-p0-verify`); running containers not recreated.
+- Root causes addressed (all from EVENT-029 live evidence):
+  1. Split lab-authorization definitions: `issue_preapproval` approved on
+     yaml origin alone while the kernel and recon mission required an
+     explicit session rule with `allow_private:true` — half-authorized runs
+     with `local_lab_bounds_applied=false` and 46x `private_ip_rejected`.
+  2. Dead caller-side `allow_private` flag in `StructuredToolRunner` and
+     Playwright browser guard, silently ignored by the kernel anti-SSRF path.
+  3. TS `isLocalLabTarget` narrower than backend `_is_local_lab_target`
+     (missing `.local/.test/.internal/.invalid`).
+  4. `phase:recon` narrative persisted as `succeeded` while underlying tools
+     failed.
+  5. No fast stop for repeated terminal policy/scope failures (47-cycle loop).
+- Implementation:
+  - `core/authorized_lab_mode.py`: `is_local_lab_scope()` +
+    `is_authorized_lab_target()` single truth; `issue_preapproval`
+    fail-closed without the explicit session rule.
+  - `core/recon_orchestrator.py`: mission gate delegates to the shared scope.
+  - `core/structured_runner.py`, `tools/playwright_tools.py`: caller flag
+    removed; kernel is the sole egress authority.
+  - `frontend-pentest/app/page.tsx`: hostname definition aligned.
+  - `core/session_store.py`: `create()` fail-fast for local targets without
+    the private opt-in.
+  - `api.py`: phase narrative inherits authoritative status.
+  - `core/autonomous_web_pentest.py`: consecutive terminal-failure stop
+    (threshold 5 via `terminal_failure_stop_threshold`), idle resets only
+    on success, streak resets on evidence/coverage progress.
+  - New config knob: `autonomous_web_pentest.terminal_failure_stop_threshold`.
+- Validation: focused suites green; **500 full-regression tests passed, 0
+  failed**; 9 existing `fpdf2` warnings; compile, YAML, `git diff --check`
+  passed; backend image built.
+- Live boundary: Phase 1F remains pending. This code gate does not prove
+  queue closure, canonical candidate validation, report readiness,
+  vulnerability recall, or a clean target. Rating unchanged. Next live run
+  must use a fresh session carrying the explicit lab rule.
+
+## PHASE1-P1-HARDENING-CODE-GATE-2026-09-15
+
+- Type: code gate only; live provider and target explicitly not run. Docker
+  image built (`nexus-p1-verify`); running containers not recreated.
+- P1-6 transport: 56-file audit found zero raw egress; 3 DNS call sites
+  moved to `guarded_dns.resolver` (`shodan_censys_tools` x2,
+  `auth_recon_tools` ASN mapper); `GuardedResolver.gethostbyname_ex` added;
+  new AST gate `test_tools_use_only_guarded_transport`.
+- P1-7 TLS/ports: `analyze_ssl_tls` verified port-aware (no change);
+  `scan_port` returns `raw_network_gated:<port>` for non-80/443 without the
+  raw-network worker; `recon_target` reports the gated list honestly.
+- P1-8 preflight: `describe_model_routing()` + cycle-1
+  `model_routing_unresolved` adaptation event on fallthrough.
+- P1-9 E2E: `tests/test_local_lab_scope_end_to_end.py` — ephemeral fixture
+  + real runner + real kernel + real mission gates, both polarities.
+- Validation: **506 full-regression tests passed, 0 failed** (500 prior + 6
+  new: 5 E2E + 1 AST gate); 9 existing `fpdf2` warnings; `git diff --check`
+  clean; backend image built.
+- Live boundary: Phase 1F remains pending; rating unchanged. P0+P1 audit
+  code work is complete; next is the live 1F run per the handoff checklist.
+
+## PHASE1-P2-GATE-REALISM-CODE-GATE-2026-09-15
+
+- Type: code gate only; live provider and target explicitly not run. Docker
+  image built (`nexus-p2-verify`); running containers not recreated.
+- P2-10: `dynamic_execution_proven` requires information gain (session +
+  per-phase), not volume. Simulation-proven on both shapes.
+- P2-11: queue closure no longer permanently blocked by one flaky
+  failed/blocked item; closure measured feasible (~35 bounded vs ~300
+  unbounded). New closure tests (pass with accounted debt, fail with
+  runnable remaining).
+- Validation: **508 full-regression tests passed, 0 failed** (506 prior + 2
+  new); 9 existing `fpdf2` warnings; `git diff --check` clean; backend
+  image built.
+- Live boundary: Phase 1F remains pending; rating unchanged. P0+P1+P2 audit
+  code work is complete; next is the live 1F run per the handoff checklist.
+
+## PHASE1-CONTRACT-CEILING-FIX-2026-09-15
+
+- Type: post-live bugfix from run `de7d94cd` (101 cycles, zero rejections,
+  crash on `search_depth=101`). No live execution in this pass; image built.
+- Fix: depth/attempt/fallback/latency/score clamps, sentinel exclusion,
+  telemetry caps, bounded live config (40 cycles / 2700s / threshold 5).
+- Validation: **511 passed, 0 failed**; diff/YAML/compose clean; image
+  `nexus-p1fix-verify` built.
+- Live boundary: Phase 1F remains pending; rating unchanged. Next is a
+  fresh bounded live 1F rerun.
+
+## PHASE1-EXECUTION-FOUNDATION-LIVE-PASS-2026-09-15
+
+- Type: live acceptance PASS, run by codex (`3dca1c21` / `cfad0931`),
+  independently verified via Supabase readback in this session.
+- Evidence: job `succeeded` + attempt `succeeded`; 43/43 tool runs
+  succeeded with zero error codes; 42 cycles/calls, 41 traces/actions;
+  90 observations; 6 inconclusive candidates; 94 inconclusive validation
+  runs; queue 3/3 completed; report artifact present; durable acceptance
+  event status `pass` with all 16 checks PASS.
+- Scope honesty: narrow surface (4 tools, 3 queue items). Foundation pass
+  only; Phases 2–7 unproven.
+- Decision: **Phase 1 Execution Foundation PASSED**. Capability scores
+  unchanged pending phase-specific evidence.
+
+## PHASE2-AI-NATIVE-ARCHITECTURE-CODE-GATE-2026-09-16
+
+- Type: code gate only; no provider, target, or live job was started.
+- Implemented P2-A/P2-B: role-aware routing and allowlists, dynamic context
+  and completion budgets, semantic retry, structured reasoning, and durable
+  role/model/action traces.
+- Implemented P2-C/P2-D: scan/attack/mission/session context, AJAX/passive/
+  technology/insertion-point wiring, typed identity differential, business
+  logic, race, OOB, retest, proof, and validation projections. Dedicated
+  XPath/LDAP/NoSQL policies reject title/summary-only signals.
+- Implemented P2-E/P2-F/P2-G: repeat/mentor/reflector/summarizer controls,
+  per-cycle role budgets, plan patches, runtime adaptation,
+  cancel-to-waiting, fixed-order XML envelope, registry, config, and harness.
+- Verification: **560 full-regression tests passed, 9 existing warnings**;
+  proof/injection subset **17 passed** and complete Phase 2 focused suite
+  **30 passed**; compile, YAML, Compose config, and `git diff --check` passed.
+  Full collection caught and verified
+  a missing `Any` import during the pass.
+- Docker builds for `pentest-ai-backend` and `nexus-worker` passed after the
+  local daemon became available.
+- Runtime preflight after recreate: backend and worker healthy, restart count
+  0; `/health/live` 200 and `/health/ready` 200 with config, Supabase,
+  durable schema, and Phase 1 acceptance schema `ok`.
+- Decision: Phase 2 live acceptance is not proven; rating unchanged. Next is
+  provider/authorized-lab preflight followed by the dedicated live gate.
+- Audit scaffold: `docs/audits/phase2/` prepared and marked
+  `TEMPLATE_NOT_EVIDENCE`; it will be filled only from the fresh live run and
+  independently verified afterward.
+
+## PHASE2-PUNCHLIST-CLOSURE-2026-09-16
+
+- Type: code fixes for 10 audit deviations vs `docs/PHASE2_PLAN_RATA_KANAN.md`.
+- Surface: naabu/log/csv restored, denied-list back to 26, `_infer` cleanup fix.
+- Runtime: validator/refiner bindable, admit fail-closed (stamped/legacy/unstamped
+  paths), oob_policy wired, YAML blocks restored, graphql/param budgets live,
+  AI-backed reflector, gateway role+fewshot+retry variant, 6 role-lock tests,
+  matrix check scoped to harness roles.
+- Validation: **566 passed, 0 failed**; diff/YAML clean.
+- Live boundary: Phase 2 live acceptance not run; rating unchanged.

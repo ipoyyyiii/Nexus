@@ -167,6 +167,107 @@ def test_executable_phase_prompt_requires_non_empty_linked_action():
     assert "empty hypotheses/actions is INVALID" in llm.calls[0][0]["content"]
 
 
+def test_coverage_bound_executable_phase_requires_concrete_endpoint_ref():
+    payload = {
+        "hypotheses": [{
+            "hypothesis_id": "h1",
+            "claim": "The observed route needs a bounded read-only check.",
+        }],
+        "actions": [{
+            "action_type": "run_read_only",
+            "tool_name": "httpx_probe",
+            "hypothesis_id": "h1",
+            "endpoint_ref": "http://lab.test/api/items",
+        }],
+        "stop": {"triggered": False},
+    }
+    llm = FakeLLM(json.dumps(payload))
+    result = make_gateway(lambda model_id: llm).reason(
+        goal="Consume one observed coverage item",
+        structured_context={
+            "target": "http://lab.test",
+            "coverage_work_queue": {
+                "items": [{"target_url": "http://lab.test/api/items"}],
+            },
+        },
+        available_capabilities=[{"tool_name": "httpx_probe", "risk": "read_only"}],
+        mission_phase="vulnerability_analysis",
+        required_action_types=("observe", "run_read_only"),
+        require_executable_action=True,
+        require_coverage_binding=True,
+    )
+
+    assert result.success is True
+    prompt = json.loads(llm.calls[0][1]["content"])
+    assert prompt["require_coverage_binding"] is True
+    assert "endpoint_ref" in prompt["response_schema"]["properties"]["actions"]["items"]["required"]
+    assert "endpoint_ref" in llm.calls[0][0]["content"]
+
+
+def test_coverage_contract_excludes_failed_diagnostics_from_allowed_targets():
+    payload = {
+        "hypotheses": [{
+            "hypothesis_id": "h1",
+            "claim": "Inspect the remaining concrete route.",
+        }],
+        "actions": [{
+            "action_type": "run_read_only",
+            "tool_name": "httpx_probe",
+            "hypothesis_id": "h1",
+            "endpoint_ref": "http://lab.test/api/items",
+        }],
+        "stop": {"triggered": False},
+    }
+    llm = FakeLLM(json.dumps(payload))
+    result = make_gateway(lambda model_id: llm).reason(
+        goal="Consume the remaining observed item",
+        structured_context={
+            "target": "http://lab.test",
+            "coverage_work_queue": {
+                "items": [
+                    {"target_url": "http://lab.test/", "status": "failed"},
+                    {"target_url": "http://lab.test/api/items", "status": "queued"},
+                ],
+            },
+        },
+        available_capabilities=[{"tool_name": "httpx_probe", "risk": "read_only"}],
+        mission_phase="vulnerability_analysis",
+        required_action_types=("observe", "run_read_only"),
+        require_executable_action=True,
+        require_coverage_binding=True,
+    )
+
+    assert result.success is True
+    prompt = json.loads(llm.calls[0][1]["content"])
+    assert "http://lab.test/api/items" in llm.calls[0][0]["content"]
+    assert "http://lab.test/\"" not in llm.calls[0][0]["content"]
+    assert prompt["structured_context"]["coverage_work_queue"]["items"][0]["status"] == "failed"
+
+
+def test_coverage_bound_executable_phase_rejects_action_without_endpoint_ref():
+    payload = {
+        "hypotheses": [{"hypothesis_id": "h1", "claim": "Inspect the route."}],
+        "actions": [{
+            "action_type": "run_read_only",
+            "tool_name": "httpx_probe",
+            "hypothesis_id": "h1",
+        }],
+        "stop": {"triggered": False},
+    }
+    llm = FakeLLM(json.dumps(payload))
+    result = make_gateway(lambda model_id: llm).reason(
+        goal="Require endpoint binding",
+        structured_context={"target": "http://lab.test"},
+        available_capabilities=[{"tool_name": "httpx_probe", "risk": "read_only"}],
+        require_executable_action=True,
+        require_coverage_binding=True,
+    )
+
+    assert result.success is False
+    assert result.failure is not None
+    assert result.failure.last_error_code == "phase_requires_coverage_bound_executable_action"
+
+
 def test_gateway_preserves_lineage_for_every_reasoning_action_type():
     action_types = (
         "observe",
@@ -656,6 +757,31 @@ def test_streaming_rejection_falls_back_once_to_sync_without_retrying_the_model(
     assert result.success is True
     assert result.attempts[0].transport_mode == "stream_to_sync"
     assert [kind for kind, _ in llm.calls] == ["stream", "invoke"]
+
+
+def test_configured_local_provider_is_sync_by_default(monkeypatch):
+    monkeypatch.setenv(
+        "NEXUS_LOCAL_LLM_BASE_URL",
+        "http://provider-local.test/v1",
+    )
+    monkeypatch.delenv("NEXUS_LOCAL_LLM_STREAMING", raising=False)
+    llm = StreamRejectedLLM()
+    llm.base_url = "http://provider-local.test/v1"
+
+    result = ReasoningGateway(
+        "qwen3.8-hauhaucs",
+        [],
+        llm_factory=lambda _model_id: llm,
+        limits=ReasoningGatewayLimits(stream_progress_mode="auto"),
+    ).reason(
+        goal="Use the configured synchronous local provider",
+        structured_context={},
+        available_capabilities=[],
+    )
+
+    assert result.success is True
+    assert result.attempts[0].transport_mode == "sync"
+    assert [kind for kind, _ in llm.calls] == ["invoke"]
 
 
 def test_context_compaction_keeps_recent_evidence_rows_and_manifest():

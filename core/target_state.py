@@ -158,6 +158,12 @@ class TargetState:
         self.knowledge_graph: Dict[str, Any] = {}
         self.coverage: List[Dict[str, Any]] = []
         self.coverage_gaps: List[Dict[str, Any]] = []
+        # Recon facts are not security-test results.  This durable projection
+        # is the handoff ledger consumed by the autonomous analysis loop.  It
+        # intentionally lives beside (and not inside) the append-only graph
+        # coverage rows because queue status/attempts are mutable scheduler
+        # state.
+        self.coverage_work_items: List[Dict[str, Any]] = []
 
     def apply_knowledge_graph(self, compiled: Dict[str, Any]) -> None:
         """Attach a redacted Stage 15 projection without making raw text canonical."""
@@ -178,11 +184,34 @@ class TargetState:
             "graph_version": graph.get("version", 0),
             "digest": graph.get("digest", ""),
             "nodes": [
-                {"kind": item.get("node_type"), "url": item.get("canonical_locator") or item.get("reference_id"), "risk": (item.get("metadata") or {}).get("risk", 0.0)}
+                {
+                    "kind": item.get("node_type"),
+                    "url": item.get("canonical_locator") or item.get("reference_id"),
+                    "reference_id": item.get("reference_id", ""),
+                    "method": item.get("method", ""),
+                    "parameter_name": item.get("parameter_name", ""),
+                    "parameter_location": item.get("parameter_location", ""),
+                    "protocol": item.get("protocol", "http"),
+                    "risk": (item.get("metadata") or {}).get("risk", 0.0),
+                    "evidence_ids": item.get("evidence_ids") or [],
+                    "source_ids": item.get("source_ids") or [],
+                }
                 for item in (compiled.get("nodes") or [])
                 if item.get("node_type") in {"asset", "origin", "service", "endpoint", "operation", "parameter", "workflow"}
             ][:200],
         })
+
+    def set_coverage_work_items(self, items: Any) -> None:
+        """Persist a redacted task-centric recon-to-analysis handoff."""
+        rows = []
+        for item in list(items or []):
+            if isinstance(item, dict):
+                rows.append(redact(dict(item)))
+            elif hasattr(item, "to_dict"):
+                rows.append(redact(item.to_dict()))
+            elif hasattr(item, "model_dump"):
+                rows.append(redact(item.model_dump(mode="json")))
+        self.coverage_work_items = rows[:20_000]
 
     def apply_technology_inventory(self, inventory: Dict[str, Any]) -> None:
         """Apply only supported, redacted Stage 24 claims to legacy state.
@@ -769,6 +798,7 @@ class TargetState:
             "knowledge_graph": self.knowledge_graph,
             "coverage": self.coverage,
             "coverage_gaps": self.coverage_gaps,
+            "coverage_work_items": self.coverage_work_items,
             "workflow": self.workflow.to_dict(),
         }
     
@@ -811,6 +841,7 @@ class TargetState:
         state.knowledge_graph = redact(data.get("knowledge_graph", {}))
         state.coverage = redact(data.get("coverage", []))
         state.coverage_gaps = redact(data.get("coverage_gaps", []))
+        state.coverage_work_items = redact(data.get("coverage_work_items", []))
         from core.workflow_models import WorkflowState
         state.workflow = WorkflowState.from_dict(data.get("workflow"))
         

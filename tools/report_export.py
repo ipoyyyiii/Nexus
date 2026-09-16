@@ -14,6 +14,7 @@ Usage:
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Any, Optional
@@ -25,6 +26,34 @@ REPORT_FORMATS = {
     "pdf": "pdf",
     "docx": "docx",
 }
+
+_INCOMPLETE_ARTIFACT_STATUSES = {
+    "blocked",
+    "cancelled",
+    "error",
+    "failed",
+    "incomplete",
+    "not_ready",
+    "partial",
+    "unavailable",
+}
+_REPORTABLE_FINDING_STATUSES = {"validated", "validated_override", "impact_proven"}
+_CANDIDATE_STATUSES = {
+    "disproven",
+    "inconclusive",
+    "reopened",
+    "suspected",
+    "stale",
+    "validating",
+}
+_ARTIFACT_MARKER_RE = re.compile(
+    r"<!--\s*nexus-report-artifact-status:\s*([a-z_]+)\s*-->",
+    re.IGNORECASE,
+)
+_INCOMPLETE_REPORT_MARKERS = (
+    "structured report unavailable",
+    "evidence persistence or schema migration is not ready",
+)
 
 
 class ReportExportError(RuntimeError):
@@ -105,22 +134,208 @@ class ReportExporter:
                 return value
         return ""
 
+    @staticmethod
+    def _finding_evidence_ids(finding: Dict[str, Any]) -> List[str]:
+        """Read canonical or legacy evidence fields without trusting status."""
+        metadata = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else {}
+        values = (
+            finding.get("evidence_ids")
+            or metadata.get("evidence_ids")
+            or finding.get("observation_ids")
+            or []
+        )
+        if not isinstance(values, (list, tuple, set)):
+            return []
+        return list(dict.fromkeys(
+            str(item).strip() for item in values if str(item).strip()
+        ))
+
+    @staticmethod
+    def _finding_validation_run_id(finding: Dict[str, Any]) -> str:
+        metadata = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else {}
+        return str(
+            finding.get("validation_run_id")
+            or metadata.get("validation_run_id")
+            or ""
+        ).strip()
+
+    @classmethod
+    def _is_structured_candidate(cls, finding: Dict[str, Any]) -> bool:
+        """Identify the current candidate projection versus legacy findings."""
+        return any(
+            key in finding
+            for key in ("candidate_id", "effective_status", "integrity", "validation_summary")
+        )
+
+    @classmethod
+    def _finding_is_exportable(cls, finding: Dict[str, Any]) -> bool:
+        """Require proof fields before a current candidate reaches an export."""
+        status = str(finding.get("status") or finding.get("effective_status") or "").strip().lower()
+        evidence_ids = cls._finding_evidence_ids(finding)
+        if status not in _REPORTABLE_FINDING_STATUSES or not evidence_ids:
+            return False
+
+        if not cls._is_structured_candidate(finding):
+            # Legacy FindingRecord payloads have no validation-run projection;
+            # the workflow report already performed the durable graph check.
+            # Requiring evidence here preserves that compatibility without
+            # allowing a status-only legacy row through.
+            return True
+
+        integrity = finding.get("integrity")
+        if not isinstance(integrity, dict):
+            return False
+        integrity_status = str(integrity.get("status") or "").strip().lower()
+        if integrity_status in {"error", "partial", "incomplete"}:
+            return False
+
+        if status == "validated":
+            if integrity.get("canonical_validation") is not True:
+                return False
+            if not cls._finding_validation_run_id(finding):
+                return False
+        else:
+            # A human override is a separate, explicit path.  It must not be
+            # inferred merely from the string ``validated_override``.
+            metadata = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else {}
+            explicit_override = (
+                finding.get("override") is True
+                or metadata.get("human_override") is True
+                or str(metadata.get("validation_source") or "").lower() in {
+                    "human_override",
+                    "operator_override",
+                }
+            )
+            if status == "validated_override" and not explicit_override:
+                return False
+        return True
+
+    @classmethod
+    def _checked_findings(cls, report_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Return safe findings and reject unproven current candidate rows.
+
+        Open/inconclusive candidates are deliberately omitted from severity
+        exports. A current candidate that *claims* a reportable status but
+        lacks durable proof is an integrity failure, not an empty finding
+        result, and must stop the export with a typed 409.
+        """
+        raw_findings = report_data.get("findings", [])
+        if raw_findings in (None, ""):
+            return []
+        if not isinstance(raw_findings, list):
+            raise ReportNotReadyError(
+                "Report findings artifact is not a list.",
+                details={"reason": "findings_artifact_invalid"},
+            )
+
+        safe: List[Dict[str, Any]] = []
+        rejected: List[Dict[str, Any]] = []
+        for finding in raw_findings:
+            if not isinstance(finding, dict):
+                rejected.append({"code": "finding_record_invalid"})
+                continue
+            status = str(finding.get("status") or finding.get("effective_status") or "").strip().lower()
+            if status in _REPORTABLE_FINDING_STATUSES:
+                if cls._finding_is_exportable(finding):
+                    safe.append(dict(finding))
+                else:
+                    rejected.append({
+                        "code": "finding_proof_incomplete",
+                        "candidate_id": str(finding.get("candidate_id") or finding.get("finding_id") or "unknown"),
+                    })
+            elif status in _CANDIDATE_STATUSES or cls._is_structured_candidate(finding):
+                # Candidate signals never become detailed severity findings.
+                continue
+            elif "status" not in finding:
+                # Old callers supplied plain finding dictionaries. Keep that
+                # rendering path, while still requiring proof for current
+                # candidate projections above.
+                safe.append(dict(finding))
+
+        if rejected:
+            raise ReportNotReadyError(
+                "Report contains finding records without complete durable proof.",
+                details={
+                    "reason": "finding_proof_incomplete",
+                    "rejected_findings": rejected[:50],
+                },
+            )
+        return safe
+
+    @classmethod
+    def _artifact_status(cls, report_data: Dict[str, Any], raw_report: str) -> Optional[str]:
+        """Resolve the explicit artifact state without conflating no findings."""
+        explicit = report_data.get("artifact_status") or report_data.get("report_artifact_status")
+        quality = report_data.get("report_quality")
+        if not explicit and isinstance(quality, dict):
+            explicit = quality.get("artifact_status")
+
+        if explicit:
+            return str(explicit).strip().lower()
+
+        marker = _ARTIFACT_MARKER_RE.search(raw_report or "")
+        if marker:
+            return marker.group(1).strip().lower()
+
+        lowered = (raw_report or "").lower()
+        if any(marker_text in lowered for marker_text in _INCOMPLETE_REPORT_MARKERS):
+            return "incomplete"
+
+        narrative = report_data.get("narrative")
+        if isinstance(narrative, dict):
+            claim_ids = narrative.get("claim_ids")
+            if (
+                str(narrative.get("status") or "").lower() == "blocked"
+                and isinstance(claim_ids, list)
+                and claim_ids
+                and narrative.get("grounding_complete") is not True
+            ):
+                return "incomplete"
+        return None
+
+    @classmethod
+    def _checked_report_data(cls, report_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate artifact/provenance gates before any format conversion."""
+        if not isinstance(report_data, dict):
+            raise ReportExportError(
+                "Report data must be an object.",
+                details={"reason": "report_data_invalid"},
+            )
+        raw_report = cls._raw_report(report_data)
+        artifact_status = cls._artifact_status(report_data, raw_report)
+        if artifact_status in _INCOMPLETE_ARTIFACT_STATUSES:
+            raise ReportNotReadyError(
+                "Report artifact is incomplete and cannot be exported.",
+                details={"artifact_status": artifact_status},
+            )
+        if artifact_status and artifact_status not in {"complete", "ready", "succeeded"}:
+            raise ReportNotReadyError(
+                "Report artifact has an unknown readiness state.",
+                details={"artifact_status": artifact_status},
+            )
+
+        checked = dict(report_data)
+        checked["findings"] = cls._checked_findings(report_data)
+        return checked
+
     def export(self, report_data: Dict, format: str = "md") -> ExportedReport:
         """Render one of the supported formats with a stable response contract."""
         normalized = normalize_report_format(format)
+        checked = self._checked_report_data(report_data)
         if normalized == "pdf":
-            return ExportedReport(self.to_pdf(report_data), "pdf", "application/pdf", "pdf")
+            return ExportedReport(self.to_pdf(checked), "pdf", "application/pdf", "pdf")
         if normalized == "docx":
             return ExportedReport(
-                self.to_docx(report_data),
+                self.to_docx(checked),
                 "docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 "docx",
             )
-        return ExportedReport(self.to_markdown(report_data), "md", "text/markdown", "md")
+        return ExportedReport(self.to_markdown(checked), "md", "text/markdown", "md")
 
     def to_markdown(self, report_data: Dict, filter_severity: str = "", filter_cwe: str = "") -> str:
         """Generate Markdown report with optional filtering."""
+        report_data = self._checked_report_data(report_data)
         target = report_data.get("target", "Unknown")
         findings = report_data.get("findings", [])
         phases = report_data.get("phases", {})
@@ -254,6 +469,7 @@ class ReportExporter:
         Generate PDF report.
         Uses fpdf2 library for PDF generation.
         """
+        report_data = self._checked_report_data(report_data)
         try:
             from fpdf import FPDF
         except ImportError as exc:
@@ -342,6 +558,7 @@ class ReportExporter:
         Generate DOCX report.
         Uses python-docx library.
         """
+        report_data = self._checked_report_data(report_data)
         try:
             from docx import Document
             from docx.shared import Inches, Pt, RGBColor

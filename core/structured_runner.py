@@ -254,27 +254,19 @@ class StructuredToolRunner:
                 if capability and capability.requires_approval and not context.approval_granted:
                     raise SafetyViolation("approval_required", f"Tool '{tool_name}' requires exact approval before execution.")
                 if self.safety_kernel and session_id and target:
-                    # A nested tool invocation (for example the httpx probe
-                    # launched by human_recon_crawl) may reuse the parent's
-                    # safety kernel without carrying the session-store object
-                    # on the runner itself.  Preserve the already-issued
-                    # local-lab authorization explicitly, but only for the
-                    # exact preapproved origin.  The kernel still performs
-                    # the normal session scope check; this flag only avoids
-                    # losing the private-IP opt-in during nested dispatch.
-                    local_lab_private = bool(
-                        context.authorized_lab_mode
-                        and context.authorized_lab_origin
-                        and SafetyKernel.origin(target)
-                        == str(context.authorized_lab_origin).rstrip("/").lower()
-                    )
+                    # The kernel is the sole authority for private-IP access:
+                    # it reads the explicit session scope rule itself (see
+                    # SafetyKernel._scope_explicitly_allows_private) and
+                    # deliberately ignores any caller-provided allow_private
+                    # flag as an anti-SSRF measure. Do not compute or pass a
+                    # flag here: the preapproval context below only controls
+                    # checkpoint approval, never network egress.
                     self.safety_kernel.require(
                         session_id, "tool_execute", target, job_id=context.job_id,
                         attempt_id=context.attempt_id, tool_run_id=run_id,
                         identity_id=context.identity_id, budget=context.budget,
                         approved=context.approval_granted,
                         mutation=bool(capability and capability.requires_approval),
-                        allow_private=local_lab_private,
                     )
                 if hasattr(tool, "invoke"):
                     output = tool.invoke(kwargs)
@@ -295,6 +287,29 @@ class StructuredToolRunner:
             result.inputs_redacted = redact(kwargs)
             result.target = result.target or target
             result.finished_at = result.finished_at or now_iso()
+            # Phase 2 policy objects are computed by the mission boundary and
+            # passed through ``runtime_config``.  Stamp their stable IDs on
+            # the authoritative tool result so a later graph/report consumer
+            # can prove which scan context and attack policy admitted the
+            # execution.  Never persist the full runtime snapshot here: it
+            # may contain transient internals and is not part of the tool
+            # result contract.
+            runtime_values = dict(runtime_config or {})
+            scan_context = runtime_values.get("scan_context")
+            scan_context_id = runtime_values.get("scan_context_id")
+            if not scan_context_id and isinstance(scan_context, dict):
+                scan_context_id = scan_context.get("context_id")
+            if scan_context_id:
+                result.metrics["scan_context_id"] = redact(str(scan_context_id))[:128]
+            for runtime_key, metric_key in (
+                ("attack_policy_id", "attack_policy_id"),
+                ("scan_policy_id", "scan_policy_id"),
+                ("mission_plan_id", "mission_plan_id"),
+                ("session_directive_id", "session_directive_id"),
+            ):
+                value = runtime_values.get(runtime_key)
+                if value:
+                    result.metrics[metric_key] = redact(str(value))[:128]
             # A retry is a new durable tool run, but it must retain an exact
             # relationship to the transient run that caused it.  The
             # autonomous controller passes these fields through
@@ -317,6 +332,24 @@ class StructuredToolRunner:
                 errors=[self._exception_error(exc)],
                 metrics={"duration_ms": round((time.monotonic() - started) * 1000, 2)},
             )
+        # Stamp Phase 2 admission metadata on both successful and failed
+        # executions.  A failed run without its context/policy IDs is not
+        # auditable: consumers could not tell whether the failure happened
+        # before or after scope/policy admission.
+        runtime_values = dict(runtime_config or {})
+        scan_context = runtime_values.get("scan_context")
+        scan_context_id = runtime_values.get("scan_context_id")
+        if not scan_context_id and isinstance(scan_context, dict):
+            scan_context_id = scan_context.get("context_id")
+        if scan_context_id:
+            result.metrics.setdefault("scan_context_id", redact(str(scan_context_id))[:128])
+        for runtime_key in (
+            "attack_policy_id", "scan_policy_id", "mission_plan_id",
+            "session_directive_id",
+        ):
+            value = runtime_values.get(runtime_key)
+            if value:
+                result.metrics.setdefault(runtime_key, redact(str(value))[:128])
         result = self._normalize_result_contract(result)
         validations = validation_engine.validate(result) if result.candidate_findings else []
         v2_decisions = []
@@ -351,7 +384,20 @@ class StructuredToolRunner:
                     # deployment has not applied the V2 trace migration. The
                     # missing audit trace is still surfaced as partial; it
                     # must never be mistaken for a validation success.
-                    result.errors.append(ToolErrorV1(code="validation_trace_persistence_error", message=str(exc), retryable=True))
+                    validation_details = getattr(exc, "details", {})
+                    if not isinstance(validation_details, dict):
+                        validation_details = {}
+                    result.errors.append(ToolErrorV1(
+                        code="validation_trace_persistence_error",
+                        message=redact(str(exc))[:2000],
+                        retryable=bool(getattr(exc, "retryable", True)),
+                        details={
+                            "exception_type": type(exc).__name__,
+                            "failure_class": "validation_persistence",
+                            "underlying_code": str(getattr(exc, "code", "") or ""),
+                            **redact(validation_details),
+                        },
+                    ))
                     if result.status == "succeeded":
                         result.status = "partial"
             try:

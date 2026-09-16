@@ -11,11 +11,13 @@ from core.tool_transport import guarded_subprocess as subprocess
 import tempfile
 import os
 import json
+from urllib.parse import urlsplit
 from core.tool_decorator import langchain_tool as tool
 from core.rate_limiter import rate_limiter
 from core.cancellation import check_cancelled
 from core.checkpoint import require_approval
-from core.auth_store import get_auth_kwargs
+from core.coverage_work_queue import normalize_work_target
+from core.structured_contract import ObservationV1, ToolErrorV1, ToolResultV1
 
 try:
     import urllib3
@@ -37,6 +39,107 @@ def _logger():
     return exec_logger
 
 
+def _binary_session_metrics(url: str) -> dict:
+    """Record that katana is deliberately running without auth state.
+
+    Katana's CLI does not accept the Nexus session vault.  Silent auth
+    guessing is worse than an explicit anonymous ledger because it makes
+    authenticated coverage look complete when it was never exercised.
+    """
+    try:
+        from core.identity_context import get_execution_context
+        from core.session_rules import SessionDirectiveV1, attach_session_to_kwargs
+
+        context = get_execution_context()
+        raw = {
+            "session_id": getattr(context, "session_id", "") if context else "",
+            "identity_id": getattr(context, "identity_id", "") if context else "",
+            "auth_context_id": getattr(context, "auth_context_id", "") if context else "",
+        }
+        _, requested = attach_session_to_kwargs(_domain_of(url), raw)
+        directive = SessionDirectiveV1(
+            domain=requested.domain,
+            session_id=requested.session_id,
+            identity_id=requested.identity_id,
+            auth_context_id=requested.auth_context_id,
+            action="anonymous",
+            cookie_names=requested.cookie_names,
+            header_names=requested.header_names,
+            storage_state_present=False,
+            reason="binary_scanner_cannot_inject_session",
+        )
+        requested_action = requested.action
+    except Exception:
+        directive = {
+            "schema_version": "1.0",
+            "domain": _domain_of(url),
+            "action": "anonymous",
+            "reason": "binary_scanner_cannot_inject_session",
+            "cookie_names": [],
+            "header_names": [],
+            "storage_state_present": False,
+        }
+        requested_action = "anonymous"
+    projection = directive.to_dict() if hasattr(directive, "to_dict") else directive
+    return {
+        "session": projection,
+        "session_action": "anonymous",
+        "interaction_log": [{
+            "type": "session_attach",
+            "action": "anonymous",
+            "requested_action": requested_action,
+            "reason": "binary_scanner_cannot_inject_session",
+            "domain": _domain_of(url),
+        }],
+    }
+
+
+def _in_scope_endpoint(value: str, base_url: str, scope: str) -> str:
+    """Return a canonical, value-free endpoint only when it is in scope."""
+    try:
+        parsed = urlsplit(value.strip())
+        base = urlsplit(base_url.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            return ""
+        if parsed.username or parsed.password or parsed.fragment:
+            return ""
+        host = parsed.hostname.lower().rstrip(".")
+        base_host = (base.hostname or "").lower().rstrip(".")
+        if scope == "host" and host != base_host:
+            return ""
+        if scope in {"subdomain", "domain"} and host != base_host and not host.endswith(f".{base_host}"):
+            return ""
+        if base.port != parsed.port:
+            return ""
+        return normalize_work_target(value, base_url)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _typed_web_result(
+    url: str,
+    status: str,
+    summary: str,
+    metrics: dict,
+    *,
+    observations: list[ObservationV1] | None = None,
+    errors: list[ToolErrorV1] | None = None,
+    depth: int = 2,
+    scope: str = "subdomain",
+) -> ToolResultV1:
+    return ToolResultV1(
+        tool_name="web_crawler",
+        category="recon",
+        target=url,
+        status=status,
+        inputs_redacted={"url": url, "depth": depth, "scope": scope},
+        summary=summary,
+        observations=observations or [],
+        metrics=metrics,
+        errors=errors or [],
+    )
+
+
 @tool("web_crawler")
 def web_crawler(url: str, depth: int = 2, scope: str = "subdomain") -> str:
     """
@@ -49,8 +152,41 @@ def web_crawler(url: str, depth: int = 2, scope: str = "subdomain") -> str:
     """
     tool_name = "Web Crawler"
     logger = _logger()
-    logger.add_log(tool_name, "START", f"Starting web crawl on {url}")
-    if check_cancelled(logger): return "CANCELLED: job cancelled by user."
+    if logger:
+        logger.add_log(tool_name, "START", f"Starting web crawl on {url}")
+    session_metrics = _binary_session_metrics(url)
+    try:
+        depth = max(1, min(5, int(depth)))
+    except (TypeError, ValueError):
+        depth = 2
+    if scope not in {"subdomain", "domain", "host"}:
+        return _typed_web_result(
+            url, "failed", "Web crawl rejected: invalid scope.", session_metrics,
+            errors=[ToolErrorV1(code="invalid_scope", message="scope must be subdomain, domain, or host")],
+            depth=depth, scope=str(scope),
+        )
+    try:
+        parsed_url = urlsplit(str(url).strip())
+        valid_url = (
+            parsed_url.scheme.lower() in {"http", "https"}
+            and bool(parsed_url.hostname)
+            and not parsed_url.username
+            and not parsed_url.password
+        )
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        return _typed_web_result(
+            url, "failed", "Web crawl rejected: invalid target URL.", session_metrics,
+            errors=[ToolErrorV1(code="invalid_target", message="target must be an HTTP(S) URL without credentials")],
+            depth=depth, scope=scope,
+        )
+    if check_cancelled(logger):
+        return _typed_web_result(
+            url, "cancelled", "Web crawl cancelled before dispatch.", session_metrics,
+            errors=[ToolErrorV1(code="cancelled", message="job cancelled by user")],
+            depth=depth, scope=scope,
+        )
 
     approved = require_approval(
         action=f"Web crawl on {url}",
@@ -59,10 +195,15 @@ def web_crawler(url: str, depth: int = 2, scope: str = "subdomain") -> str:
         exec_logger=logger,
     )
     if not approved:
-        return "CANCELLED: approval rejected or timeout."
+        return _typed_web_result(
+            url, "cancelled", "Web crawl cancelled: approval rejected or timed out.", session_metrics,
+            errors=[ToolErrorV1(code="approval_rejected", message="approval rejected or timed out")],
+            depth=depth, scope=scope,
+        )
 
     domain = _domain_of(url)
 
+    output_file = ""
     try:
         # Create temp output file
         with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
@@ -109,8 +250,22 @@ def web_crawler(url: str, depth: int = 2, scope: str = "subdomain") -> str:
                 for line in f:
                     endpoint = line.strip()
                     if endpoint and endpoint.startswith("http"):
-                        endpoints.append(endpoint)
+                        normalized = _in_scope_endpoint(endpoint, url, scope)
+                        if normalized and normalized not in endpoints:
+                            endpoints.append(normalized)
             os.unlink(output_file)
+
+        observations = [
+            ObservationV1(
+                role="external",
+                kind="endpoint_discovery",
+                summary="Endpoint discovered by katana.",
+                target_url=endpoint,
+                method="GET",
+                metadata={"source": "katana", "scope": scope, "session_action": "anonymous"},
+            )
+            for endpoint in endpoints
+        ]
 
         # Categorize endpoints
         categories = {
@@ -153,17 +308,47 @@ def web_crawler(url: str, depth: int = 2, scope: str = "subdomain") -> str:
         if not endpoints:
             output += "[✅] No endpoints discovered.\n"
 
-        logger.add_log(tool_name, "SUCCESS", f"Web crawl complete. Found: {len(endpoints)} endpoints")
-
-        return output
+        if logger:
+            logger.add_log(tool_name, "SUCCESS", f"Web crawl complete. Found: {len(endpoints)} endpoints")
+        session_metrics.update({
+            "endpoints_discovered": len(endpoints),
+            "scope_filtered": True,
+            "command_returncode": getattr(result, "returncode", 0),
+        })
+        status = "succeeded" if getattr(result, "returncode", 0) == 0 else "partial"
+        errors = []
+        if status == "partial":
+            errors.append(ToolErrorV1(
+                code="crawler_process_failed",
+                message="katana exited with a non-zero status; discovered output is partial.",
+                retryable=True,
+                details={"returncode": getattr(result, "returncode", None)},
+            ))
+        return _typed_web_result(
+            url, status, output, session_metrics,
+            observations=observations, errors=errors, depth=depth, scope=scope,
+        )
 
     except subprocess.TimeoutExpired:
         if os.path.exists(output_file):
             os.unlink(output_file)
-        return f"ERROR: Web crawl timed out after 5 minutes for {domain}"
+        session_metrics.update({"timed_out": True, "endpoints_discovered": 0})
+        return _typed_web_result(
+            url, "partial", f"Web crawl timed out after 5 minutes for {domain}", session_metrics,
+            errors=[ToolErrorV1(code="crawler_timeout", message=f"katana timed out for {domain}", retryable=True)],
+            depth=depth, scope=scope,
+        )
     except FileNotFoundError:
-        return "ERROR: katana not found. Install: https://github.com/projectdiscovery/katana"
+        return _typed_web_result(
+            url, "failed", "katana executable was not found.", session_metrics,
+            errors=[ToolErrorV1(code="crawler_binary_missing", message="katana executable was not found")],
+            depth=depth, scope=scope,
+        )
     except Exception as e:
         if os.path.exists(output_file):
             os.unlink(output_file)
-        return f"ERROR: Web crawl failed: {str(e)}"
+        return _typed_web_result(
+            url, "failed", "Web crawl failed.", session_metrics,
+            errors=[ToolErrorV1(code="crawler_failed", message=str(e), retryable=True)],
+            depth=depth, scope=scope,
+        )

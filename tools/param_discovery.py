@@ -1,7 +1,8 @@
+import hashlib
 import json
 import time
 from typing import Optional
-from urllib.parse import urlparse, urlencode
+from urllib.parse import parse_qsl, urlparse, urlencode, urlunparse
 
 from core.tool_transport import guarded_requests as requests
 import urllib3
@@ -15,7 +16,7 @@ from core.redact import redact
 from core.proxy_router import proxy_router
 from core.auth_store import inject_into_session
 from core.safety_kernel import SafetyViolation
-from core.structured_contract import ToolErrorV1, ToolResultV1
+from core.structured_contract import ObservationV1, ToolErrorV1, ToolResultV1
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -41,8 +42,127 @@ def _auth_session(url: str):
     """Create a context-bound session and attach any operator auth state."""
     session = requests.Session()
     session.verify = True
-    inject_into_session(session, _domain_of(url))
+    try:
+        from core.identity_context import get_execution_context
+
+        context = get_execution_context()
+        inject_into_session(
+            session,
+            _domain_of(url),
+            session_id=getattr(context, "session_id", "") if context else "",
+            identity_id=getattr(context, "identity_id", "") if context else "",
+            auth_context_id=getattr(context, "auth_context_id", "") if context else "",
+        )
+    except TypeError:
+        # Preserve compatibility with a legacy test double/store adapter that
+        # only accepts the original two arguments.
+        inject_into_session(session, _domain_of(url))
     return session
+
+
+def _session_metrics(url: str) -> tuple[dict, object]:
+    """Resolve session metadata without copying credential values."""
+    from core.session_rules import attach_session_to_kwargs
+
+    try:
+        from core.identity_context import get_execution_context
+        context = get_execution_context()
+    except Exception:
+        context = None
+    raw = {
+        "session_id": getattr(context, "session_id", "") if context else "",
+        "identity_id": getattr(context, "identity_id", "") if context else "",
+        "auth_context_id": getattr(context, "auth_context_id", "") if context else "",
+        "header_names": list(HEADERS.keys()),
+    }
+    _, directive = attach_session_to_kwargs(_domain_of(url), raw)
+    projection = directive.to_dict()
+    metrics = {
+        "session": projection,
+        "session_action": directive.action,
+        "interaction_log": [{
+            "type": "session_attach",
+            "action": directive.action,
+            "domain": directive.domain,
+            "reason": directive.reason,
+            "session_id": directive.session_id,
+            "identity_id": directive.identity_id,
+            "auth_context_id": directive.auth_context_id,
+            "header_names": list(directive.header_names),
+            "cookie_names": list(directive.cookie_names),
+        }],
+    }
+    return metrics, directive
+
+
+def _session_blocked_result(tool_name: str, url: str, metrics: dict, directive: object) -> ToolResultV1:
+    action = str(getattr(directive, "action", "require_refresh"))
+    code = "session_expired" if action == "block_expired" else "session_refresh_required"
+    message = "Session is expired or revoked." if action == "block_expired" else "Explicit session identity/auth context is required."
+    return ToolResultV1(
+        tool_name=tool_name,
+        category="recon",
+        target=url,
+        status="failed",
+        summary=f"{tool_name} did not run because the selected session context is not usable.",
+        metrics=metrics,
+        errors=[ToolErrorV1(code=code, message=message, retryable=False)],
+    )
+
+
+def _with_session_metrics(result: ToolResultV1, metrics: dict) -> ToolResultV1:
+    return result.model_copy(update={
+        "metrics": {**(result.metrics or {}), **metrics},
+    })
+
+
+def _safe_observation_target(url: str) -> str:
+    """Keep endpoint identity while dropping query values from observations."""
+    try:
+        parsed = urlparse(str(url or ""))
+        names = []
+        for name, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            if name and name not in names:
+                names.append(name)
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", "", urlencode([(name, "") for name in names]), ""))
+    except (TypeError, ValueError):
+        return redact(str(url or ""))[:4000]
+
+
+def _parameter_observations(
+    url: str,
+    method: str,
+    rows: list[dict],
+    *,
+    location: str,
+    parser_context: str,
+) -> list[ObservationV1]:
+    observations: list[ObservationV1] = []
+    target = _safe_observation_target(url)
+    for row in rows[:200]:
+        parameter = str(row.get("parameter") or row.get("header") or "").strip()
+        if not parameter:
+            continue
+        insertion_id = "ins_" + hashlib.sha256(
+            f"{method.upper()}|{target}|{location}|{parameter}".encode()
+        ).hexdigest()[:24]
+        observations.append(ObservationV1(
+            role="test",
+            kind="parameter_discovery",
+            summary=f"Observed parameter candidate: {parameter}",
+            target_url=target,
+            method=method.upper(),
+            metadata={
+                "protocol": "http",
+                "parser_context": parser_context,
+                "parameter": parameter,
+                "parameter_location": location,
+                "insertion_id": insertion_id,
+                "source": row.get("source") or "parameter_discovery",
+                "semantic_signal": True,
+            },
+        ))
+    return observations
 
 
 def _proxy_kwargs(proxy: Optional[dict]) -> dict:
@@ -83,7 +203,13 @@ def _request_error(tool_name: str, url: str, exc: BaseException, *, phase: str) 
     )
 
 
-def _failed_request_result(tool_name: str, url: str, error: ToolErrorV1) -> ToolResultV1:
+def _failed_request_result(
+    tool_name: str,
+    url: str,
+    error: ToolErrorV1,
+    *,
+    session_metrics: Optional[dict] = None,
+) -> ToolResultV1:
     return ToolResultV1(
         tool_name=tool_name,
         category="recon",
@@ -95,6 +221,7 @@ def _failed_request_result(tool_name: str, url: str, error: ToolErrorV1) -> Tool
             "request_failures": 1,
             "baseline_request_failed": True,
             "transport_diagnostic": error.model_dump(mode="json"),
+            **(session_metrics or {}),
         },
     )
 
@@ -255,6 +382,9 @@ def param_discovery_get(url: str, tech_stack: str = "") -> str:
     if not approved:
         return "DIBATALKAN: approval rejected atau timeout."
 
+    session_metrics, directive = _session_metrics(url)
+    if getattr(directive, "action", "") in {"block_expired", "require_refresh"}:
+        return _session_blocked_result(tool_name, url, session_metrics, directive)
     SESSION = _auth_session(url)
     domain = _domain_of(url)
 
@@ -262,6 +392,21 @@ def param_discovery_get(url: str, tech_stack: str = "") -> str:
     if tech_stack and tech_stack.lower() in TECH_SPECIFIC:
         tech_params = TECH_SPECIFIC[tech_stack.lower()]
         wordlist = tech_params + [p for p in wordlist if p not in tech_params]
+
+    # Bound the wordlist by the attack policy so a ~107-param bruteforce
+    # cannot silently exceed the per-endpoint request budget.
+    try:
+        from core.attack_policy import budget_for as _policy_budget_for
+        from core.attack_policy import load_attack_policy as _load_attack_policy
+        from core.config_loader import get_config as _get_policy_config
+
+        _policy_budget = _policy_budget_for(
+            _load_attack_policy(_get_policy_config()), "param_discovery_get"
+        )
+        if _policy_budget > 0:
+            wordlist = wordlist[: _policy_budget * 5]
+    except Exception:
+        pass
 
     request_errors: list[ToolErrorV1] = []
     failed_requests = 0
@@ -280,6 +425,7 @@ def param_discovery_get(url: str, tech_stack: str = "") -> str:
             tool_name,
             url,
             _request_error(tool_name, url, exc, phase="baseline"),
+            session_metrics=session_metrics,
         )
 
     if logger:
@@ -419,7 +565,10 @@ def param_discovery_get(url: str, tech_stack: str = "") -> str:
         target=url,
         status=result["status"],
         summary=f"GET parameter discovery completed with {tested} tested requests and {failed_requests} failures.",
-        metrics=redact(result),
+        observations=_parameter_observations(
+            url, "GET", discovered, location="query", parser_context="json",
+        ),
+        metrics={**redact(result), **session_metrics},
         errors=request_errors,
     )
 
@@ -448,6 +597,9 @@ def param_discovery_post(url: str, content_type: str = "application/x-www-form-u
     if not approved:
         return "DIBATALKAN: approval rejected atau timeout."
 
+    session_metrics, directive = _session_metrics(url)
+    if getattr(directive, "action", "") in {"block_expired", "require_refresh"}:
+        return _session_blocked_result(tool_name, url, session_metrics, directive)
     SESSION = _auth_session(url)
     domain = _domain_of(url)
     use_json = "json" in content_type.lower()
@@ -471,6 +623,7 @@ def param_discovery_post(url: str, content_type: str = "application/x-www-form-u
             tool_name,
             url,
             _request_error(tool_name, url, exc, phase="baseline"),
+            session_metrics=session_metrics,
         )
 
     discovered = []
@@ -560,7 +713,12 @@ def param_discovery_post(url: str, content_type: str = "application/x-www-form-u
         target=url,
         status=result["status"],
         summary=f"POST parameter discovery completed with {tested} tested requests and {failed_requests} failures.",
-        metrics=redact(result),
+        observations=_parameter_observations(
+            url, "POST", discovered,
+            location="body_json" if use_json else "body_form",
+            parser_context="json" if use_json else "form",
+        ),
+        metrics={**redact(result), **session_metrics},
         errors=request_errors,
     )
 
@@ -606,6 +764,9 @@ def param_discovery_headers(url: str) -> str:
         "X-HTTP-Method-Override", "X-Method-Override",
     ]
 
+    session_metrics, directive = _session_metrics(url)
+    if getattr(directive, "action", "") in {"block_expired", "require_refresh"}:
+        return _session_blocked_result(tool_name, url, session_metrics, directive)
     SESSION = _auth_session(url)
     domain = _domain_of(url)
     request_errors: list[ToolErrorV1] = []
@@ -625,6 +786,7 @@ def param_discovery_headers(url: str) -> str:
             tool_name,
             url,
             _request_error(tool_name, url, exc, phase="baseline"),
+            session_metrics=session_metrics,
         )
 
     interesting_headers = []
@@ -688,6 +850,9 @@ def param_discovery_headers(url: str) -> str:
         target=url,
         status=result["status"],
         summary=f"Header parameter discovery completed with {tested} tested requests and {failed_requests} failures.",
-        metrics=redact(result),
+        observations=_parameter_observations(
+            url, "GET", interesting_headers, location="header", parser_context="unknown",
+        ),
+        metrics={**redact(result), **session_metrics},
         errors=request_errors,
     )

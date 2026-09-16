@@ -7,7 +7,9 @@ turns them into a reproducible pass/fail decision for 1A-1F.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence
+from collections.abc import Iterable as IterableABC
+from urllib.parse import urlsplit, urlunsplit
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 
 _KNOWN_SKIP_CLASSES = {
@@ -27,6 +29,110 @@ def _error_value(error: Any, key: str, default: Any = None) -> Any:
     if isinstance(error, Mapping):
         return error.get(key, default)
     return getattr(error, key, default)
+
+
+def _error_items(errors: Any) -> list[Any]:
+    """Normalize the two durable error shapes without losing fail-closedness.
+
+    Structured rows normally store ``errors`` as a list, while older rows and
+    a few adapters store one error object directly.  Iterating a mapping would
+    yield its keys and silently make a retryable error look non-retryable, so a
+    mapping is deliberately treated as one error item.  Strings are also kept
+    as one opaque item rather than expanded character-by-character.
+    """
+    if errors is None:
+        return []
+    if isinstance(errors, Mapping):
+        return [errors] if errors else []
+    if isinstance(errors, (str, bytes)):
+        return [errors]
+    if isinstance(errors, IterableABC):
+        return list(errors)
+    return [errors]
+
+
+def _string_items(values: Any) -> list[str]:
+    """Normalize diagnostic collections without splitting scalar messages."""
+    if values is None:
+        return []
+    if isinstance(values, Mapping):
+        return [str(values)]
+    if isinstance(values, (str, bytes)):
+        return [str(values)]
+    if isinstance(values, IterableABC):
+        return [str(item) for item in values]
+    return [str(values)]
+
+
+def _explicit_true(value: Any) -> bool:
+    """Interpret a persisted boolean without treating ``"false"`` as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().casefold() in {"true", "1", "yes"}
+    return value == 1
+
+
+def _canonical_target(target: Any) -> str:
+    """Return a conservative comparison form for a tool target.
+
+    Recovery is allowed to close a historical failure only when the retry was
+    aimed at the same target.  The comparison removes URL presentation-only
+    differences (scheme/hostname case, default HTTP(S) port, empty root path,
+    and fragments) but preserves path, query, non-default port, and user-info.
+    That avoids treating two distinct application routes as the same target.
+    """
+    raw = str(target or "").strip()
+    if not raw:
+        return ""
+
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+
+    if not parsed.scheme or not parsed.netloc:
+        # Non-URL targets (for example a logical lab identifier) have no safe
+        # generic normalization beyond whitespace trimming.
+        return raw
+
+    scheme = parsed.scheme.casefold()
+    try:
+        hostname = parsed.hostname
+        if not hostname:
+            return raw
+        try:
+            hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError:
+            hostname = hostname.casefold()
+        hostname = hostname.casefold().rstrip(".")
+
+        if ":" in hostname and not hostname.startswith("["):
+            host = f"[{hostname}]"
+        else:
+            host = hostname
+
+        try:
+            port = parsed.port
+        except ValueError:
+            return raw
+
+        if port is not None and not (
+            (scheme == "http" and port == 80)
+            or (scheme == "https" and port == 443)
+        ):
+            host = f"{host}:{port}"
+
+        # Preserve user-info exactly if a caller supplied it.  It is unusual
+        # for a target, but dropping it would make distinct authority strings
+        # compare equal.
+        if "@" in parsed.netloc:
+            host = f"{parsed.netloc.rsplit('@', 1)[0]}@{host}"
+
+        path = parsed.path or "/"
+        return urlunsplit((scheme, host, path, parsed.query, ""))
+    except (AttributeError, UnicodeError, ValueError):
+        return raw
 
 
 def _check(
@@ -61,6 +167,8 @@ def evaluate_phase1_acceptance(
     dynamic_execution_proven: bool = False,
     legacy_provider_errors: Sequence[str] = (),
     candidate_evidence_verified: Optional[Mapping[str, bool]] = None,
+    coverage_queue: Optional[Any] = None,
+    coverage_required: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate the full execution-foundation gate without false positives.
 
@@ -91,7 +199,7 @@ def evaluate_phase1_acceptance(
         not any(
             _error_value(error, "code", "") == "private_ip_rejected"
             for row in authoritative
-            for error in (row.get("errors") or [])
+            for error in _error_items(row.get("errors"))
         ),
         "No authoritative execution may be rejected by the configured local-lab scope.",
     )
@@ -104,35 +212,234 @@ def evaluate_phase1_acceptance(
 
     def _retryable(row: Mapping[str, Any]) -> bool:
         return any(
-            bool(_error_value(error, "retryable", False))
-            for error in (row.get("errors") or [])
+            _explicit_true(_error_value(error, "retryable", False))
+            for error in _error_items(row.get("errors"))
         )
 
-    def _valid_tool_recovery(row: Mapping[str, Any]) -> Optional[str]:
-        """Return the prior run only for a real, same-target recovery link."""
-        recovery = (row.get("metrics") or {}).get("recovery") or {}
-        prior_id = str(recovery.get("recovered_from_run_id") or "")
-        if not prior_id:
-            return None
-        prior = runs_by_id.get(prior_id)
-        if not prior or not _retryable(prior):
-            return None
-        if str(row.get("status") or "").lower() != "succeeded":
-            return None
-        if str(row.get("tool_name") or "") != str(prior.get("tool_name") or ""):
-            return None
-        current_target = str(row.get("target") or "")
-        prior_target = str(prior.get("target") or "")
-        if current_target != prior_target:
-            return None
-        return prior_id
+    def _container(row: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+        value = row.get(key)
+        return value if isinstance(value, Mapping) else {}
 
-    recovered_ids = {
-        prior_id
-        for row in authoritative
-        for prior_id in [_valid_tool_recovery(row)]
-        if prior_id
-    }
+    def _row_value(row: Mapping[str, Any], *keys: str) -> Any:
+        """Read identity fields from the durable row without guessing values."""
+        containers = [
+            row,
+            _container(row, "metadata"),
+            _container(row, "metrics"),
+            _container(row, "context"),
+        ]
+        for container in containers:
+            for key in keys:
+                value = container.get(key)
+                if value is not None and str(value).strip():
+                    return value
+        return None
+
+    def _identifier(value: Any) -> str:
+        if value is None or isinstance(value, (Mapping, list, tuple, set)):
+            return ""
+        if isinstance(value, bool):
+            return ""
+        return str(value).strip()
+
+    def _row_target(row: Mapping[str, Any]) -> str:
+        return _identifier(_row_value(row, "target", "target_url"))
+
+    def _row_session(row: Mapping[str, Any]) -> str:
+        return _identifier(_row_value(row, "session_id"))
+
+    def _recovery_payload(row: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Return recovery metadata and whether a recovery marker was present."""
+        containers = [
+            row,
+            _container(row, "metrics"),
+            _container(row, "metadata"),
+        ]
+        for container in containers:
+            for key in ("recovery", "recovery_lineage"):
+                if key not in container:
+                    continue
+                value = container.get(key)
+                if isinstance(value, Mapping):
+                    return dict(value), True
+                return {}, True
+        return {}, False
+
+    def _recovery_value(
+        recovery: Mapping[str, Any],
+        *keys: str,
+    ) -> Any:
+        lineage = recovery.get("lineage")
+        containers = [
+            recovery,
+            lineage if isinstance(lineage, Mapping) else {},
+        ]
+        for container in containers:
+            for key in keys:
+                value = container.get(key)
+                if value is not None and str(value).strip():
+                    return value
+        return None
+
+    def _validate_tool_recovery(
+        row: Mapping[str, Any],
+    ) -> tuple[Optional[str], dict[str, Any]]:
+        """Validate one explicit recovery lineage, conservatively.
+
+        A successful row never heals a historical failure merely because it
+        appears later in the input or uses the same tool name.  The success
+        must explicitly reference the failed run, and any available session,
+        tool, and target lineage must agree exactly after safe target
+        canonicalization.
+        """
+        recovery, marker_present = _recovery_payload(row)
+        current_id = _identifier(row.get("tool_run_id"))
+        details: dict[str, Any] = {
+            "recovered_run_id": current_id,
+            "valid": False,
+        }
+        if not marker_present:
+            return None, details
+
+        prior_id = _identifier(
+            _recovery_value(
+                recovery,
+                "recovered_from_run_id",
+                "recovery_of_run_id",
+                "parent_tool_run_id",
+                "parent_run_id",
+            )
+        )
+        details["recovered_from_run_id"] = prior_id
+        if not prior_id:
+            details["reason"] = "missing_recovery_parent_run_id"
+            return None, details
+        if not current_id:
+            details["reason"] = "missing_recovery_run_id"
+            return None, details
+
+        prior = runs_by_id.get(prior_id)
+        if prior is None:
+            details["reason"] = "recovery_parent_run_not_found"
+            return None, details
+
+        prior_status = str(prior.get("status") or "").lower()
+        if prior_status not in {"failed", "error", "partial"}:
+            details["reason"] = "recovery_parent_not_failed"
+            return None, details
+        if not _retryable(prior):
+            details["reason"] = "recovery_parent_not_retryable"
+            return None, details
+        if str(row.get("status") or "").lower() != "succeeded":
+            details["reason"] = "recovery_success_not_succeeded"
+            return None, details
+        if _error_items(row.get("errors")):
+            details["reason"] = "recovery_success_contains_errors"
+            return None, details
+
+        current_tool = _identifier(row.get("tool_name"))
+        prior_tool = _identifier(prior.get("tool_name"))
+        lineage_tool = _identifier(
+            _recovery_value(
+                recovery,
+                "recovered_from_tool_name",
+                "recovery_tool_name",
+                "parent_tool_name",
+                "tool_name",
+            )
+        )
+        details.update({
+            "tool_name": current_tool,
+            "prior_tool_name": prior_tool,
+        })
+        if not current_tool or not prior_tool or current_tool != prior_tool:
+            details["reason"] = "recovery_tool_mismatch"
+            return None, details
+        if lineage_tool and lineage_tool != prior_tool:
+            details["reason"] = "recovery_lineage_tool_mismatch"
+            return None, details
+
+        current_target = _row_target(row)
+        prior_target = _row_target(prior)
+        lineage_target = _identifier(
+            _recovery_value(
+                recovery,
+                "recovered_from_target",
+                "prior_target",
+                "target",
+            )
+        )
+        current_canonical_target = _canonical_target(current_target)
+        prior_canonical_target = _canonical_target(prior_target)
+        details.update({
+            "target": current_canonical_target,
+            "prior_target": prior_canonical_target,
+        })
+        if (
+            not current_canonical_target
+            or not prior_canonical_target
+            or current_canonical_target != prior_canonical_target
+        ):
+            details["reason"] = "recovery_target_mismatch"
+            return None, details
+        if lineage_target and _canonical_target(lineage_target) != prior_canonical_target:
+            details["reason"] = "recovery_lineage_target_mismatch"
+            return None, details
+
+        current_session = _row_session(row)
+        prior_session = _row_session(prior)
+        lineage_session = _identifier(
+            _recovery_value(
+                recovery,
+                "recovered_from_session_id",
+                "parent_session_id",
+                "session_id",
+            )
+        )
+        details.update({
+            "session_id": current_session,
+            "prior_session_id": prior_session,
+        })
+        # Existing legacy fixtures have no session fields at all.  If any
+        # session identity is present, however, all sides must be present and
+        # equal; partial identity is not sufficient to close a failure.
+        if current_session or prior_session or lineage_session:
+            if not current_session or not prior_session:
+                details["reason"] = "recovery_session_lineage_incomplete"
+                return None, details
+            if current_session != prior_session:
+                details["reason"] = "recovery_session_mismatch"
+                return None, details
+            if lineage_session and lineage_session != prior_session:
+                details["reason"] = "recovery_lineage_session_mismatch"
+                return None, details
+
+        lineage_run_id = _identifier(
+            _recovery_value(recovery, "recovery_run_id", "current_run_id")
+        )
+        if lineage_run_id and lineage_run_id != current_id:
+            details["reason"] = "recovery_lineage_run_mismatch"
+            return None, details
+
+        details["valid"] = True
+        return prior_id, details
+
+    recovery_links: list[dict[str, Any]] = []
+    recovery_rejections: list[dict[str, Any]] = []
+    recovered_ids: set[str] = set()
+    for row in authoritative:
+        prior_id, details = _validate_tool_recovery(row)
+        if prior_id:
+            recovered_ids.add(prior_id)
+            recovery_links.append({
+                "recovered_run_id": str(row.get("tool_run_id") or ""),
+                "recovered_from_run_id": prior_id,
+                "target": details.get("target", ""),
+                "session_id": details.get("session_id", ""),
+            })
+        elif details.get("reason"):
+            recovery_rejections.append(details)
+
     failed = [
         row for row in authoritative
         if str(row.get("status") or "").lower() in {"failed", "error"}
@@ -142,6 +449,11 @@ def evaluate_phase1_acceptance(
         row for row in authoritative
         if str(row.get("status") or "").lower() == "partial"
         and str(row.get("tool_run_id") or "") not in recovered_ids
+    ]
+    recovered_historical_failures = [
+        row for row in authoritative
+        if str(row.get("tool_run_id") or "") in recovered_ids
+        and str(row.get("status") or "").lower() in {"failed", "error", "partial"}
     ]
     untyped_skips = []
     invalid_skip_classes = []
@@ -181,22 +493,42 @@ def evaluate_phase1_acceptance(
         actual={"missing_reason": untyped_skips, "invalid_class": invalid_skip_classes, "required_skip": required_skips},
     )
 
-    recovery_links = [
-        {
-            "recovered_run_id": str(row.get("tool_run_id") or ""),
-            "recovered_from_run_id": prior_id,
-        }
-        for row in authoritative
-        for prior_id in [_valid_tool_recovery(row)]
-        if prior_id
+    retryable_failure_rows = [
+        row for row in authoritative
+        if str(row.get("status") or "").lower() in {"failed", "error", "partial"}
+        and _retryable(row)
     ]
+    recovery_required = bool(retryable_failure_rows)
     recovered = bool(recovery_links)
+    recovery_gate_passed = (
+        not recovery_required
+        or bool(recovery_test_passed and recovered)
+    )
     _check(
         checks,
         "retry_recovery_durable",
-        bool(recovery_test_passed and recovered),
-        "A retryable failure must be followed by a success linked to its prior run and verified by the recovery fixture.",
-        actual={"fixture": recovery_test_passed, "durable_link": recovered, "links": recovery_links},
+        recovery_gate_passed,
+        "When a retryable failure occurs, it must be followed by a success linked to its prior run and verified by the recovery fixture; with no retryable failure, this check is not applicable.",
+        actual={
+            "fixture": recovery_test_passed,
+            "durable_link": recovered,
+            "required": recovery_required,
+            "not_applicable": not recovery_required,
+            "retryable_failure_run_ids": [
+                str(row.get("tool_run_id") or "unknown")
+                for row in retryable_failure_rows
+            ],
+            "links": recovery_links,
+            "rejected_links": recovery_rejections,
+            "recovered_historical_failure_run_ids": [
+                str(row.get("tool_run_id") or "unknown")
+                for row in recovered_historical_failures
+            ],
+            "unresolved_failure_run_ids": [
+                str(row.get("tool_run_id") or "unknown")
+                for row in [*failed, *partial]
+            ],
+        },
     )
 
     cycle_rows = [
@@ -212,7 +544,9 @@ def evaluate_phase1_acceptance(
         str(item.get("cycle_id") or "")
         for item in cycle_rows
         if str(item.get("cycle_id") or "")
-        and str(item.get("status") or "").lower() == "failed"
+        and str(item.get("status") or "").lower() in {
+            "failed", "error", "partial", "cancelled",
+        }
     }
     recovered_cycle_ids = set()
     for item in reasoning_cycles:
@@ -255,7 +589,9 @@ def evaluate_phase1_acceptance(
     unresolved_model_failures = [
         str(item.get("call_id") or item.get("model_id") or "unknown")
         for index, item in enumerate(call_rows)
-        if str(item.get("status") or "").lower() in {"failed", "error"}
+        if str(item.get("status") or "").lower() in {
+            "failed", "error", "partial", "cancelled",
+        }
         and not (
             str((item.get("metadata") or {}).get("recovered_by_call_id") or "") in successful_call_ids
             and call_positions.get(
@@ -319,12 +655,79 @@ def evaluate_phase1_acceptance(
         bool(dynamic_execution_proven),
         "The no-fixed-cap contract must be proven by a test that preserves all model actions beyond the historical cap.",
     )
+    queue_metrics: Dict[str, Any] = {}
+    if coverage_queue is not None:
+        if isinstance(coverage_queue, Mapping):
+            raw_summary = coverage_queue.get("summary") if isinstance(coverage_queue.get("summary"), Mapping) else coverage_queue
+            queue_metrics = dict(raw_summary or {})
+            queue_items = [dict(item or {}) for item in (coverage_queue.get("items") or []) if isinstance(item, Mapping)]
+            if "unaccounted_items" in coverage_queue:
+                unaccounted = int(coverage_queue.get("unaccounted_items") or 0)
+            else:
+                unaccounted = int(
+                    queue_metrics.get(
+                        "unaccounted",
+                        queue_metrics.get("unresolved", 0),
+                    )
+                    or 0
+                )
+        else:
+            queue_items = [dict(item or {}) for item in coverage_queue if isinstance(item, Mapping)]
+            queue_metrics = {
+                "total": len(queue_items),
+                "runnable": sum(1 for item in queue_items if str(item.get("status") or "") in {"queued", "requeue", "inconclusive"}),
+                "in_progress": sum(1 for item in queue_items if str(item.get("status") or "") == "in_progress"),
+                "failed": sum(1 for item in queue_items if str(item.get("status") or "") == "failed"),
+                "blocked": sum(1 for item in queue_items if str(item.get("status") or "") == "blocked"),
+                "inconclusive": sum(1 for item in queue_items if str(item.get("status") or "") == "inconclusive"),
+            }
+            unaccounted = int(
+                queue_metrics.get("runnable", 0)
+                + queue_metrics.get("in_progress", 0)
+            )
+        queue_metrics["unaccounted_items"] = unaccounted
+        queue_metrics["unaccounted"] = unaccounted
+        queue_metrics["accounted"] = max(
+            0,
+            int(queue_metrics.get("total", 0) or 0) - unaccounted,
+        )
+        # The gate requires every discovered item to reach an execution
+        # outcome: no runnable, in-progress, inconclusive, or unaccounted work
+        # may remain. Failed/blocked items are accounted-for debt — they were
+        # attempted and typed, so they no longer block closure; the separate
+        # required_tools_no_failed_runs gate still fails the run when an
+        # authoritative tool actually failed.
+        queue_complete = (
+            bool(queue_metrics.get("total", 0))
+            and int(queue_metrics.get("runnable", 0) or 0) == 0
+            and int(queue_metrics.get("in_progress", 0) or 0) == 0
+            and int(queue_metrics.get("inconclusive", 0) or 0) == 0
+            and int(queue_metrics.get("unaccounted_items", 0) or 0) == 0
+        )
+        queue_metrics["failed_items"] = int(queue_metrics.get("failed", 0) or 0)
+        queue_metrics["blocked_items"] = int(queue_metrics.get("blocked", 0) or 0)
+        _check(
+            checks,
+            "coverage_work_queue_accounted",
+            queue_complete,
+            "Every discovered coverage work item must be durably accounted for before the execution-foundation run can pass.",
+            actual=queue_metrics,
+        )
+    elif coverage_required:
+        _check(
+            checks,
+            "coverage_work_queue_present",
+            False,
+            "The production acceptance path must provide the final target-scoped coverage queue projection.",
+            actual=None,
+        )
+    validation_error_items = _string_items(validation_errors)
     _check(
         checks,
         "validation_persistence_clean",
-        not list(validation_errors),
+        not validation_error_items,
         "No validation trace persistence error may occur.",
-        actual=list(validation_errors),
+        actual=validation_error_items,
     )
 
     validated_without_evidence = []
@@ -332,7 +735,13 @@ def evaluate_phase1_acceptance(
         if str(item.get("status") or "").lower() != "validated":
             continue
         candidate_id = str(item.get("candidate_id") or "unknown")
-        evidence_ids = (item.get("metadata") or {}).get("evidence_ids") or item.get("observation_ids") or []
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+        evidence_ids = (
+            item.get("evidence_ids")
+            or metadata.get("evidence_ids")
+            or item.get("observation_ids")
+            or []
+        )
         # IDs embedded in a candidate row are only claims. The live adapter
         # must additionally verify that every ID resolves to an observation
         # linked to this candidate and owned by the same session.
@@ -351,21 +760,48 @@ def evaluate_phase1_acceptance(
     )
 
     quality = report.get("report_quality") or {}
+    quality_gates = quality.get("gates") if isinstance(quality.get("gates"), Mapping) else {}
+    empty_no_finding_artifact = (
+        quality.get("artifact_status") == "complete"
+        and int(quality.get("redaction_leaks") or 0) == 0
+        and int(quality.get("claim_count") or 0) == 0
+        and int(quality.get("validated_candidate_count") or 0) == 0
+        and not _string_items(quality.get("source_errors"))
+    )
+    legacy_report_ready = (
+        quality.get("status") == "ready"
+        and float(quality.get("quality_score") or 0) == 1.0
+        and int(quality.get("redaction_leaks") or 0) == 0
+    )
+    strict_report_ready = (
+        (
+            legacy_report_ready
+            or empty_no_finding_artifact
+        )
+        and bool(
+            quality_gates.get(
+                "artifact_complete",
+                quality.get("artifact_status") == "complete",
+            )
+        )
+    )
+    # The optional coverage gate is used by the production acceptance path.
+    # Keep the historical evaluator fixture contract intact when callers do
+    # not opt into that stricter artifact requirement.
+    report_ready = strict_report_ready if coverage_required else legacy_report_ready
     _check(
         checks,
         "report_ready_and_grounded",
-        quality.get("status") == "ready"
-        and float(quality.get("quality_score") or 0) == 1.0
-        and int(quality.get("redaction_leaks") or 0) == 0,
-        "The structured report must be ready, fully grounded, and redaction-clean.",
-        actual=quality,
+        report_ready,
+        "The report artifact must be complete and redaction-clean. A complete no-finding artifact is accepted as an execution result, not as proof that the target is clean.",
+        actual={**quality, "empty_no_finding_artifact": empty_no_finding_artifact},
     )
     _check(
         checks,
         "legacy_provider_path_clean",
-        not list(legacy_provider_errors),
+        not _string_items(legacy_provider_errors),
         "The authoritative path may not contain legacy assessor/provider errors.",
-        actual=list(legacy_provider_errors),
+        actual=_string_items(legacy_provider_errors),
     )
 
     required_checks = [item for item in checks if item["required"]]
@@ -380,6 +816,20 @@ def evaluate_phase1_acceptance(
             "authoritative_tool_runs": len(authoritative),
             "failed_runs": len(failed),
             "partial_runs": len(partial),
+            "recovered_historical_failures": len(recovered_historical_failures),
+            "unresolved_failure_runs": len(failed) + len(partial),
+            "recovery_links": len(recovery_links),
+            "recovery_rejections": len(recovery_rejections),
+            "recovery_required": recovery_required,
+            "recovery_not_applicable": not recovery_required,
+            "recovered_historical_failure_run_ids": [
+                str(row.get("tool_run_id") or "unknown")
+                for row in recovered_historical_failures
+            ],
+            "unresolved_failure_run_ids": [
+                str(row.get("tool_run_id") or "unknown")
+                for row in [*failed, *partial]
+            ],
             "typed_skip_count": sum(
                 1
                 for item in authoritative
@@ -391,6 +841,8 @@ def evaluate_phase1_acceptance(
             "reasoning_cycles": len(reasoning_cycles),
             "model_calls": len(model_calls),
             "model_action_traces": len(model_action_traces),
+            "coverage_work_queue": queue_metrics or None,
+            "coverage_required": bool(coverage_required),
             "validated_candidates": sum(
                 1 for item in candidates if str(item.get("status") or "").lower() == "validated"
             ),

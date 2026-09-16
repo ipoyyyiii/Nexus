@@ -1,0 +1,39 @@
+# TEMPLATE_NOT_EVIDENCE
+# Replace every placeholder with the exact command/config used for one fresh
+# Phase 2 live acceptance. Do not put secrets in this file.
+
+# Repository provenance
+git rev-parse HEAD
+git status --short
+git diff --check
+
+# Static gates
+python -m pytest -q <focused-phase2-suite>
+python -m pytest -q
+python -m compileall -q core tools tests
+docker compose config --quiet
+
+# Build/recreate (record the exact command actually used)
+docker compose build pentest-ai-backend nexus-worker
+docker compose up -d --force-recreate pentest-ai-backend nexus-worker
+
+# Runtime preflight
+docker compose ps
+curl -fsS http://127.0.0.1:8000/health/live
+curl -fsS http://127.0.0.1:8000/health/ready
+
+# Provider preflight (record only redacted URL; use the secret from the
+# operator environment, never from this packet)
+<provider-health-command>
+<provider-models-command>
+<provider-executable-contract-smoke-command>
+
+# Live Phase 2 acceptance (use the repository's approved harness/endpoint)
+<fresh-session-creation-command>
+<phase2-live-acceptance-command>
+<durable-readback-export-command>
+
+# Artifact finalization
+<redaction-and-manifest-command>
+<checksum-generation-command>
+<independent-verification-command>

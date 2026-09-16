@@ -34,6 +34,16 @@ from core.knowledge_graph_contract import (
     TechnologyFingerprintV1,
     TechnologySignalV1,
 )
+from core.ajax_spider import plan_ajax_events
+from core.attack_policy import allows as attack_policy_allows
+from core.attack_policy import load_attack_policy
+from core.insertion_points import enumerate_insertion_points
+from core.mission_plan import build_mission_plan, diff_mission_plan
+from core.passive_rules import run_passive_rules
+from core.scan_context import build_scan_context, scan_context_contains, scan_context_digest
+from core.scan_policy import apply_scan_policy_row, enforce_at_dispatch, load_scan_policy
+from core.session_rules import attach_session_to_kwargs, build_session_directives
+from core.tech_wiring import wiring_allows, wire_technology
 
 
 RECON_MISSION_SENTINEL = "__recon_mission__"
@@ -60,6 +70,11 @@ LOCAL_LAB_PERIMETER_TOOLS = frozenset({
     "amass_enum",
     "detect_subdomain_takeover",
     "gau_urls",
+})
+
+TLS_RECON_TOOLS = frozenset({
+    "SSL/TLS Analyzer",
+    "ssl_scanner",
 })
 
 
@@ -170,6 +185,70 @@ def _is_local_lab_target(target: str) -> bool:
     return bool(address.is_private or address.is_loopback or address.is_link_local or address.is_reserved)
 
 
+def _tls_target_state(target: str) -> Dict[str, Any]:
+    """Classify whether a TLS capability applies to the target URL.
+
+    TLS tools require an HTTPS origin.  Treating ``http://`` as a transport
+    failure causes a harmless applicability mismatch to trip the recon
+    integrity gate.  Invalid URLs remain explicit input failures, while
+    unsupported schemes are visible non-applicable skips.
+    """
+    raw = str(target or "").strip()
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (TypeError, ValueError):
+        return {
+            "state": "invalid",
+            "reason": "tls_target_invalid",
+            "scheme": "",
+            "host": "",
+            "port": None,
+            "endpoint": "",
+        }
+
+    if not scheme or not host or parsed.username or parsed.password:
+        return {
+            "state": "invalid",
+            "reason": "tls_target_invalid",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "endpoint": "",
+        }
+
+    endpoint_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    endpoint = endpoint_host if port is None else f"{endpoint_host}:{port}"
+    if scheme == "https":
+        return {
+            "state": "applicable",
+            "reason": "",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "endpoint": endpoint,
+        }
+    if scheme == "http":
+        return {
+            "state": "not_applicable",
+            "reason": "tls_not_applicable_http",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "endpoint": endpoint,
+        }
+    return {
+        "state": "not_applicable",
+        "reason": "tls_scheme_unsupported",
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "endpoint": endpoint,
+    }
+
+
 class ReconOrchestrator:
     """Plan and execute the current recon capability set through one boundary."""
 
@@ -192,6 +271,110 @@ class ReconOrchestrator:
         self.tool_resolver = tool_resolver
         self.runner = runner
         self._waf_strategy: Dict[str, Any] = {}
+        # Phase 2C immutable boundary projections.  They are kept on the
+        # orchestrator only as the current mission snapshot; the runner still
+        # receives redacted IDs through runtime_config and remains the sole
+        # execution authority.
+        self._scan_context = None
+        self._scan_policy = None
+        self._attack_policy = None
+        self._mission_plan = None
+        self._mission_delta = None
+        self._session_directives: list[dict[str, Any]] = []
+        self._technology_wirings: list[Any] = []
+        self._passive_wait: dict[str, Any] = {}
+        self._scan_context_error = ""
+
+    def _session_projection(self, session_id: str) -> Dict[str, Any]:
+        if not session_id or not self.session_store:
+            return {}
+        try:
+            value = self.session_store.get(session_id) or {}
+            if isinstance(value, dict):
+                return value
+            if hasattr(value, "model_dump"):
+                dumped = value.model_dump(mode="json")
+                return dict(dumped) if isinstance(dumped, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _build_phase2_contexts(
+        self,
+        target: str,
+        session_id: str,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+        """Create the typed Phase 2C projections for one recon mission.
+
+        This helper intentionally accepts an empty session projection for
+        legacy/unit callers.  Scope enforcement still happens in the
+        StructuredToolRunner; a missing/invalid root context is surfaced and
+        execute() fails closed before dispatch rather than silently widening
+        the target.
+        """
+        projection = self._session_projection(session_id)
+        source_config = dict(config or self._recon_config())
+        context = build_scan_context(
+            target,
+            session_id,
+            projection,
+            identity_id=str(projection.get("identity_id") or ""),
+            auth_context_id=str(projection.get("auth_context_id") or ""),
+        )
+        scan_raw = dict(self.config.get("scan_policy") or {})
+        # Recon settings remain a backwards-compatible source for the policy
+        # fields while the top-level scan_policy block is authoritative when
+        # present. Local-lab bounds are applied after loading this policy.
+        for key in (
+            "max_tools", "max_runs", "mission_timeout_seconds", "max_endpoints",
+            "max_depth", "max_followups_per_endpoint",
+        ):
+            # Do not insert ``None`` into the typed policy.  ``dict.setdefault``
+            # looks harmless here, but a missing legacy recon setting becomes
+            # an explicit null and ``validate_scan_policy`` correctly rejects
+            # it as an invalid integer.  The policy object already owns its
+            # defaults, so only bridge values that are actually configured.
+            if key not in scan_raw and source_config.get(key) is not None:
+                scan_raw[key] = source_config[key]
+        # Legacy/unit callers use sub-second deadlines to exercise timeout
+        # transitions.  The persisted policy keeps its operational minimum of
+        # one second, while execute() still honors that explicit test/runtime
+        # deadline below instead of turning it into a malformed context.
+        try:
+            if "mission_timeout_seconds" in scan_raw and float(scan_raw["mission_timeout_seconds"]) < 1:
+                scan_raw["mission_timeout_seconds"] = 1
+        except (TypeError, ValueError):
+            pass
+        scan_policy = load_scan_policy({"scan_policy": scan_raw})
+        attack_raw = dict(self.config.get("attack_policy") or {})
+        attack_policy = load_attack_policy({"attack_policy": attack_raw}, context)
+        directives = [
+            item.to_dict()
+            for item in build_session_directives(
+                [{
+                    "domain": target,
+                    "session_id": session_id,
+                    "identity_id": projection.get("identity_id", ""),
+                    "auth_context_id": projection.get("auth_context_id", ""),
+                    "cookie_names": projection.get("cookie_names") or (),
+                    "header_names": projection.get("header_names") or (),
+                    "storage_state_present": projection.get("storage_state_present", False),
+                }]
+            )
+        ]
+        return context, scan_policy, attack_policy, directives
+
+    def _stamp_plan_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach stable policy IDs without exposing policy internals to tools."""
+        context = self._scan_context
+        if context is not None:
+            row["scan_context_id"] = str(getattr(context, "context_id", ""))
+        if self._scan_policy is not None:
+            row["scan_policy_id"] = str(getattr(self._scan_policy, "policy_id", ""))
+        if self._attack_policy is not None:
+            row["attack_policy_id"] = str(getattr(self._attack_policy, "policy_id", ""))
+        return row
 
     def _recon_config(self) -> Dict[str, Any]:
         configured = dict(self.config.get("recon") or {})
@@ -257,27 +440,28 @@ class ReconOrchestrator:
         This is intentionally narrower than the global ``allow_private``
         safety switch.  A local target is only treated as a lab target when
         the active session both points at a local hostname and explicitly
-        allows private addressing in a matching allow rule.
+        allows private addressing in a matching allow rule.  The definition
+        is shared with ``core.authorized_lab_mode.is_local_lab_scope`` so
+        the mission gate stays conservative even for lab hostnames outside
+        the approval yaml (bounds + perimeter skips are safe restrictions,
+        not approval power).
         """
-        if not session_id or not self.session_store or not _is_local_lab_target(target):
+        if not session_id or not self.session_store:
             return False
         try:
             context = self.session_store.get(session_id) or {}
         except Exception:
             return False
-        hostname = (urlsplit(str(target)).hostname or "").lower().rstrip(".")
-        for rule in context.get("scope_rules") or []:
-            if not isinstance(rule, dict):
-                continue
-            pattern = str(rule.get("pattern") or "").strip().lower()
-            if (
-                rule.get("rule_type") == "allow"
-                and bool(rule.get("allow_private", False))
-                and pattern
-                and fnmatch.fnmatch(hostname, pattern)
-            ):
-                return True
-        return False
+        try:
+            from core.authorized_lab_mode import is_local_lab_scope
+
+            in_scope, _, _ = is_local_lab_scope(
+                target=target,
+                session_context=context,
+            )
+            return bool(in_scope)
+        except Exception:
+            return False
 
     def _bounded_mission_config(self, target: str, session_id: str, config: Dict[str, Any]) -> tuple[Dict[str, Any], bool]:
         """Apply a finite fan-out budget only to explicitly scoped local labs."""
@@ -301,13 +485,34 @@ class ReconOrchestrator:
         *,
         selected_tools: Optional[Iterable[str]] = None,
         approval_granted: bool = False,
+        _config_override: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        config = self._recon_config()
+        config = dict(_config_override) if _config_override is not None else self._recon_config()
+        self._scan_context_error = ""
+        try:
+            (
+                self._scan_context,
+                self._scan_policy,
+                self._attack_policy,
+                self._session_directives,
+            ) = self._build_phase2_contexts(target, session_id, config)
+        except Exception as exc:
+            # Keep planning observable for callers that want diagnostics, but
+            # never let execute() dispatch from a malformed root context.
+            self._scan_context = None
+            self._scan_policy = None
+            self._attack_policy = None
+            self._session_directives = []
+            self._scan_context_error = f"{type(exc).__name__}: {exc}"[:500]
         selected = set(selected_tools) if selected_tools is not None else None
         output: list[dict[str, Any]] = []
         max_tools = max(1, int(config.get("max_tools", len(_specs())) or len(_specs())))
         eligible_count = 0
-        local_lab_scope = self._explicit_local_lab_scope(target, session_id)
+        local_lab_scope = bool(
+            self._scan_context is not None
+            and getattr(self._scan_context, "is_local_lab", False)
+        ) or self._explicit_local_lab_scope(target, session_id)
+        tls_state = _tls_target_state(target)
 
         for spec in _specs():
             if selected is not None and spec.public_name not in selected:
@@ -324,10 +529,28 @@ class ReconOrchestrator:
                 "approval_required": spec.approval_required,
                 "status": "eligible",
                 "reason": "eligible",
+                "is_local_lab": local_lab_scope,
+                "tls_applicable": tls_state["state"] == "applicable",
+                "tls_reason": tls_state.get("reason", ""),
+                "provider_enabled": bool(config.get("provider_queries_enabled", False)),
+                "raw_network_enabled": bool(config.get("raw_network_enabled", False)),
+                "r2_enabled": bool(config.get("r2_active_enabled", False)),
+                "approval_granted": bool(approval_granted),
             }
 
-            if local_lab_scope and spec.public_name in LOCAL_LAB_PERIMETER_TOOLS:
+            if (
+                local_lab_scope
+                and spec.public_name in LOCAL_LAB_PERIMETER_TOOLS
+                and not (
+                    spec.public_name in TLS_RECON_TOOLS
+                    and tls_state["state"] == "applicable"
+                )
+            ):
                 row.update(status="skipped", reason="local_lab_not_applicable")
+            elif spec.public_name in TLS_RECON_TOOLS and tls_state["state"] == "not_applicable":
+                row.update(status="skipped", reason=str(tls_state["reason"]))
+            elif spec.public_name in TLS_RECON_TOOLS and tls_state["state"] == "invalid":
+                row.update(status="unavailable", reason="tls_target_invalid")
             elif spec.internal:
                 waf = self._waf_config()
                 if not waf.get("enabled", True):
@@ -344,13 +567,31 @@ class ReconOrchestrator:
                 row.update(status="waiting_approval", reason="exact_approval_required")
 
             if row["status"] == "eligible":
+                # Apply the same mission policy once the legacy applicability
+                # chain has established that the capability is otherwise
+                # runnable. This keeps legacy reason vocabulary stable while
+                # making lane/budget enforcement a first-class projection.
+                if self._scan_policy is not None:
+                    audited = apply_scan_policy_row(
+                        {**row, "provider_enabled": True, "raw_network_enabled": True,
+                         "r2_enabled": True, "approval_granted": True},
+                        self._scan_policy,
+                    )
+                    if not bool(audited.get("eligible", True)):
+                        row.update(
+                            status="skipped",
+                            reason=str(audited.get("reason") or "scan_policy_lane_disabled"),
+                        )
                 if eligible_count >= max_tools:
-                    row.update(status="skipped", reason="recon_tool_budget_exhausted")
+                    if row["status"] == "eligible":
+                        row.update(status="skipped", reason="recon_tool_budget_exhausted")
                 else:
-                    eligible_count += 1
+                    if row["status"] == "eligible":
+                        eligible_count += 1
 
             row["skip_class"] = self._skip_class(str(row.get("reason") or ""))
             row["coverage_required"] = self._coverage_required(row, local_lab_scope)
+            self._stamp_plan_row(row)
 
             output.append(row)
 
@@ -368,6 +609,7 @@ class ReconOrchestrator:
                     "skip_class": "unavailable",
                     "coverage_required": True,
                 })
+                self._stamp_plan_row(output[-1])
         return output
 
     @staticmethod
@@ -386,15 +628,23 @@ class ReconOrchestrator:
         if value in {
             "local_lab_not_applicable", "provider_queries_disabled",
             "waf_testing_disabled", "waf_strategy_suppressed",
+            "tls_not_applicable_http", "tls_scheme_unsupported",
         }:
             return "not_applicable"
+        if value in {"tls_target_invalid", "tls_target_invalid_url"}:
+            return "invalid_target"
         if value in {"approval_required", "exact_approval_required"}:
             return "approval_blocked"
         if value in {
             "raw_network_disabled", "r2_active_disabled",
             "recon_circuit_breaker_open", "waf_circuit_breaker_open",
+            "attack_policy_disabled", "scan_policy_lane_disabled",
         }:
             return "capability_disabled" if value == "r2_active_disabled" else "policy_blocked"
+        if value == "scan_context_rejected":
+            return "policy_blocked"
+        if value.startswith("tech_excluded"):
+            return "not_applicable"
         if "budget" in value or value in {"mission_timeout", "mission_cancelled"}:
             return "budget_or_cancelled"
         if value in {"tool_not_registered", "not_recon_capability"}:
@@ -439,7 +689,11 @@ class ReconOrchestrator:
         if public_name == "Active Recon Target":
             return {"url": target}
         if public_name == "SSL/TLS Analyzer":
-            return {"domain": host}
+            # Keep the HTTPS port from the scoped target. The analyzer uses
+            # the guarded TLS transport, which is IPv4-aware for Docker labs
+            # and does not silently fall back to port 443.
+            parsed = urlsplit(target)
+            return {"domain": host, "port": int(parsed.port or 443)}
         if public_name in {"ssl_scanner", "wp_scanner"}:
             return {"url": target}
         if public_name == "DNS & Subdomain Enumerator":
@@ -451,7 +705,10 @@ class ReconOrchestrator:
         if public_name == "detect_subdomain_takeover":
             return {"subdomain": host}
         if public_name == "human_recon_crawl":
-            return {"url": target, "goal": goal, "session_id": session_id, "structured": True}
+            kwargs = {"url": target, "goal": goal, "session_id": session_id, "structured": True}
+            if self._scan_context is not None:
+                kwargs["scan_context"] = self._scan_context.to_dict()
+            return kwargs
         if public_name == "browser_workflow_discovery":
             return {"url": target, "goal": goal, "session_id": session_id, "captures": "[]", "identity_ids": "[]"}
         if public_name == "web_crawler":
@@ -636,7 +893,19 @@ class ReconOrchestrator:
             )
 
     @staticmethod
-    def knowledge_sources(target: str, plan: List[Dict[str, Any]], results: List[ToolResultV1], session_id: str = "") -> Dict[str, Any]:
+    def knowledge_sources(
+        target: str,
+        plan: List[Dict[str, Any]],
+        results: List[ToolResultV1],
+        session_id: str = "",
+        *,
+        scan_context: Any = None,
+        scan_policy: Any = None,
+        attack_policy: Any = None,
+        mission_plan: Any = None,
+        technology_wirings: Any = None,
+        session_directives: Any = None,
+    ) -> Dict[str, Any]:
         origins = [{"reference_id": "recon-origin", "url": target, "status": "observed"}]
         capabilities = []
         observations = []
@@ -653,6 +922,8 @@ class ReconOrchestrator:
         parameters = []
         schemas = []
         static_assets = []
+        passive_findings = []
+        insertion_points = []
         graph_edges = []
         seen_endpoints: set[tuple[str, str]] = set()
         endpoint_refs: Dict[tuple[str, str], str] = {}
@@ -660,6 +931,7 @@ class ReconOrchestrator:
         seen_schemas: set[str] = set()
         seen_static_assets: set[str] = set()
         seen_assets: set[tuple[str, str]] = set()
+        seen_passive: set[tuple[str, str, str]] = set()
 
         def add_asset(reference_id: str, locator: str, asset_kind: str, *, status: str = "observed", source: str = "", freshness: str = "unknown", confidence: float = 0.5, evidence_ids: Optional[List[str]] = None, source_ids: Optional[List[str]] = None, metadata: Optional[Dict[str, Any]] = None) -> str:
             ref = _safe_key(reference_id or locator)
@@ -864,6 +1136,41 @@ class ReconOrchestrator:
                 "metadata": {"asset_kind": asset_kind},
             })
 
+        def header_observation(observation: ObservationV1, summary: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any], bool]:
+            """Extract a redacted response-header projection when present.
+
+            Passive rules must never infer missing controls from an arbitrary
+            tool result.  The third return value therefore distinguishes an
+            explicitly captured empty header map from a result that contains
+            no response-header evidence at all.
+            """
+            metadata = dict(observation.metadata or {})
+            candidates = (
+                metadata.get("response_headers"),
+                metadata.get("headers"),
+                summary.get("response_headers"),
+                summary.get("headers"),
+            )
+            headers: Dict[str, Any] = {}
+            present = False
+            for candidate in candidates:
+                if isinstance(candidate, dict):
+                    headers = redact(candidate)
+                    present = True
+                    break
+            passive_metadata = {
+                key: metadata.get(key)
+                for key in (
+                    "sensitive", "auth_required", "contains_private_data", "set_cookie",
+                    "response_status", "content_type", "resource_type",
+                )
+                if key in metadata
+            }
+            for key in ("sensitive", "auth_required", "contains_private_data", "set_cookie"):
+                if key not in passive_metadata and key in summary:
+                    passive_metadata[key] = summary.get(key)
+            return headers, passive_metadata, present
+
         for item in plan:
             name = str(item.get("public_name") or "")
             capability_key = name
@@ -991,6 +1298,63 @@ class ReconOrchestrator:
                     "source_ids": [source_id],
                     "metadata": observation.metadata,
                 })
+
+                # Passive headers/cookies are first-class observations.  They
+                # are deliberately kept separate from candidate findings: a
+                # missing header is a review signal until an active validator
+                # proves exploitability and impact.
+                passive_headers, passive_metadata, headers_present = header_observation(
+                    observation,
+                    parsed_summary,
+                )
+                if headers_present:
+                    passive_url = observation.target_url or target
+                    for passive in run_passive_rules(
+                        passive_url,
+                        passive_headers,
+                        passive_metadata,
+                        observation.observation_id,
+                        source_id,
+                    ):
+                        passive_key = (
+                            passive.rule_id,
+                            passive.url,
+                            passive.observation_id,
+                        )
+                        if passive_key in seen_passive:
+                            continue
+                        seen_passive.add(passive_key)
+                        passive_row = passive.to_dict()
+                        passive_ref = f"passive-{stable_digest(passive_row, 24)}"
+                        passive_findings.append({
+                            "reference_id": passive_ref,
+                            **passive_row,
+                            "node_type": "observation",
+                        })
+                        observations.append({
+                            "reference_id": passive_ref,
+                            "label": passive.rule_id,
+                            "kind": "passive_finding",
+                            "url": passive.url,
+                            "method": observation.method,
+                            "status": "observed",
+                            "evidence_ids": [passive.observation_id] if passive.observation_id else [],
+                            "source_ids": [passive.source_id] if passive.source_id else [],
+                            "metadata": redact({
+                                "rule_id": passive.rule_id,
+                                "severity": passive.severity,
+                                "evidence": passive.evidence,
+                                "validated": False,
+                            }),
+                        })
+                        graph_edges.append({
+                            "source_reference_id": ref,
+                            "target_reference_id": passive_ref,
+                            "relation": "derived_from",
+                            "status": "observed",
+                            "evidence_ids": [passive.observation_id] if passive.observation_id else [],
+                            "source_ids": [passive.source_id] if passive.source_id else [],
+                        })
                 endpoint = observation.target_url or ""
                 add_endpoint(endpoint, observation.method or "GET", [observation.observation_id], source_id)
 
@@ -1042,6 +1406,7 @@ class ReconOrchestrator:
             parameters=parameters,
             schemas=schemas,
         )
+        insertion_points.extend(contract.get("insertion_points") or [])
         # Stage 26 correlates the same passive captures into identity/session
         # and workflow intelligence. It never authenticates, submits forms, or
         # turns auth labels into authorization proof.
@@ -1132,12 +1497,14 @@ class ReconOrchestrator:
                 "fingerprints": len(technology.get("technology_fingerprints") or technologies),
                 "signals": len(technology.get("technology_signals") or []),
                 "capabilities": len(technology.get("technology_capabilities") or capabilities),
+                "wirings": len(technology.get("technology_wiring") or technology_wirings or []),
             },
             "application_contract": {
                 "operations": len(contract.get("application_operations") or []),
                 "inputs": len(contract.get("input_semantics") or []),
                 "schemas": len(contract.get("application_schemas") or schemas),
                 "flows": len(contract.get("data_flows") or []),
+                "insertion_points": len(insertion_points),
             },
             "identity_workflow": {
                 "identities": len(identity_workflow.get("identities") or []),
@@ -1164,6 +1531,20 @@ class ReconOrchestrator:
             "parameters": parameters,
             "schemas": schemas,
             "static_assets": static_assets,
+            "passive_findings": passive_findings,
+            "insertion_points": insertion_points,
+            "phase2_context": redact({
+                "scan_context_id": getattr(scan_context, "context_id", "") if scan_context is not None else "",
+                "scan_context_digest": getattr(scan_context, "digest", "") if scan_context is not None else "",
+                "scan_policy_id": getattr(scan_policy, "policy_id", "") if scan_policy is not None else "",
+                "attack_policy_id": getattr(attack_policy, "policy_id", "") if attack_policy is not None else "",
+                "mission_plan_id": getattr(mission_plan, "mission_id", "") if mission_plan is not None else "",
+                "session_directive_ids": [
+                    item.get("directive_id", "")
+                    for item in (session_directives or [])
+                    if isinstance(item, dict)
+                ],
+            }),
             "surface_inventory": inventory.model_dump(mode="json"),
             **technology,
             **contract,
@@ -1506,6 +1887,12 @@ class ReconOrchestrator:
             }
             for family, values in sorted(conflicts.items())
         ]
+        technology_wiring_rows = wire_technology(
+            [item.model_dump(mode="json") for item in fingerprints],
+            [item.model_dump(mode="json") for item in capabilities],
+        )
+        technology_wiring = [item.model_dump(mode="json") for item in technology_wiring_rows]
+        technology_wiring_digest = stable_digest(technology_wiring, 64)
         inventory = {
             "schema_version": "24.0",
             "target": redact(target)[:2000],
@@ -1513,12 +1900,15 @@ class ReconOrchestrator:
             "signals": [item.model_dump(mode="json") for item in signals],
             "capabilities": [item.model_dump(mode="json") for item in capabilities],
             "contradictions": contradiction_records,
+            "technology_wiring": technology_wiring,
+            "technology_wiring_digest": technology_wiring_digest,
             "digest": stable_digest({
                 "target": target,
                 "fingerprints": [item.model_dump(mode="json") for item in fingerprints],
                 "signals": [item.model_dump(mode="json") for item in signals],
                 "capabilities": [item.model_dump(mode="json") for item in capabilities],
                 "contradictions": contradiction_records,
+                "technology_wiring": technology_wiring,
             }, 64),
         }
         return {
@@ -1526,6 +1916,8 @@ class ReconOrchestrator:
             "technology_fingerprints": [item.as_graph_source() for item in fingerprints],
             "technology_capabilities": [item.model_dump(mode="json") for item in capabilities],
             "technology_contradictions": contradiction_records,
+            "technology_wiring": technology_wiring,
+            "technology_wiring_digest": technology_wiring_digest,
             "technology_inventory": inventory,
             "technology_inventory_digest": inventory["digest"],
         }
@@ -1630,6 +2022,7 @@ class ReconOrchestrator:
             return "unknown"
 
         semantic_rows: List[InputSemanticV1] = []
+        insertion_point_rows: List[Dict[str, Any]] = []
         semantic_by_param: Dict[str, InputSemanticV1] = {}
         for parameter in parameter_rows:
             parameter_id = str(parameter.get("reference_id") or "")
@@ -1652,6 +2045,26 @@ class ReconOrchestrator:
                 confidence=confidence,
                 metadata={"classification": "name_and_location_heuristic", "stage": 25},
             )
+            endpoint = endpoint_by_ref.get(endpoint_ref) or {
+                "url": target,
+                "method": parameter.get("method") or "GET",
+                "reference_id": endpoint_ref,
+            }
+            point_rows = enumerate_insertion_points(
+                endpoint,
+                [{
+                    "name": name,
+                    "location": parameter.get("parameter_location") or "unknown",
+                    "evidence_ids": parameter.get("evidence_ids") or [],
+                    "source_ids": parameter.get("source_ids") or [],
+                }],
+            )
+            point_dicts = [point.to_dict() for point in point_rows]
+            insertion_point_rows.extend(point_dicts)
+            item.metadata = redact({
+                **item.metadata,
+                "insertion_point_ids": [point["insertion_id"] for point in point_dicts],
+            })
             semantic_rows.append(item)
             semantic_by_param[parameter_id] = item
 
@@ -1823,6 +2236,7 @@ class ReconOrchestrator:
             "data_flows": flows,
             "contract_contradictions": contradictions,
             "contract_capabilities": capability_hints,
+            "insertion_points": insertion_point_rows,
             "application_contract_inventory": inventory.model_dump(mode="json"),
             "application_contract_digest": inventory.digest,
         }
@@ -2103,6 +2517,152 @@ class ReconOrchestrator:
             print(f"[KNOWLEDGE] graph persistence failed: {type(exc).__name__}: {str(exc)[:500]}")
             return {"status": "failed", "reason": "knowledge_graph_persistence", "error": str(exc)[:500]}
 
+    def _phase2_runtime_config(self, mission_plan: Any = None) -> Dict[str, Any]:
+        """Return the redacted Phase 2 admission snapshot for one tool run.
+
+        The runner receives identifiers and a deliberately small context
+        projection.  It must not receive the session's cookie/header values or
+        a mutable policy object that could be changed by an adapter.
+        """
+        values: Dict[str, Any] = {}
+        if self._scan_context is not None:
+            values["scan_context"] = redact(self._scan_context.to_dict())
+            values["scan_context_id"] = str(getattr(self._scan_context, "context_id", ""))
+            values["scan_context_digest"] = str(getattr(self._scan_context, "digest", ""))
+        if self._scan_policy is not None:
+            values["scan_policy_id"] = str(getattr(self._scan_policy, "policy_id", ""))
+            values["scan_policy_digest"] = str(getattr(self._scan_policy, "digest", ""))
+        if self._attack_policy is not None:
+            values["attack_policy_id"] = str(getattr(self._attack_policy, "policy_id", ""))
+            values["attack_policy_digest"] = str(getattr(self._attack_policy, "digest", ""))
+        if mission_plan is not None:
+            values["mission_plan_id"] = str(getattr(mission_plan, "mission_id", ""))
+            values["mission_plan_digest"] = str(getattr(mission_plan, "digest", ""))
+        directive_rows = []
+        for item in self._session_directives:
+            if isinstance(item, dict):
+                directive_rows.append({
+                    "directive_id": str(item.get("directive_id") or ""),
+                    "domain": str(item.get("domain") or "")[:500],
+                    "action": str(item.get("action") or "")[:80],
+                    "session_id": str(item.get("session_id") or "")[:120],
+                    "identity_id": str(item.get("identity_id") or "")[:120],
+                    "auth_context_id": str(item.get("auth_context_id") or "")[:120],
+                })
+        if directive_rows:
+            values["session_directives"] = redact(directive_rows)
+            values["session_directive_id"] = directive_rows[0].get("directive_id", "")
+        return values
+
+    def _phase2_trace_fields(self, mission_plan: Any = None) -> Dict[str, Any]:
+        """Stable IDs attached to every planned/queued/dispatch trace row."""
+        runtime = self._phase2_runtime_config(mission_plan)
+        return {
+            key: runtime[key]
+            for key in (
+                "scan_context_id", "scan_policy_id", "attack_policy_id",
+                "mission_plan_id", "session_directive_id",
+            )
+            if runtime.get(key)
+        }
+
+    def _context_rejected_result(
+        self,
+        target: str,
+        session_id: str,
+        plan: List[Dict[str, Any]],
+        reason: str,
+        *,
+        scope: Any = None,
+    ) -> Dict[str, Any]:
+        """Return a truthful no-dispatch result for an invalid root context."""
+        results: list[ToolResultV1] = []
+        trace: list[Dict[str, Any]] = []
+        for item in plan:
+            item.update(
+                status="skipped",
+                reason="scan_context_rejected",
+                skip_class="policy_blocked",
+                coverage_required=True,
+            )
+            self._stamp_plan_row(item)
+            skipped = self._skip_result(item, target)
+            results.append(skipped)
+            self._persist_skip(session_id, skipped)
+            trace.append({
+                "sequence": len(trace) + 1,
+                "tool_run_id": skipped.tool_run_id,
+                "tool_name": str(item.get("public_name") or "unknown"),
+                "target": target,
+                "depth": 0,
+                "role": "seed",
+                "status": skipped.status,
+                "reason": "scan_context_rejected",
+                "queue_remaining": max(0, len(plan) - len(trace) - 1),
+                **self._phase2_trace_fields(),
+            })
+        mission_plan = build_mission_plan(
+            target,
+            self._scan_context,
+            self._attack_policy,
+            self._scan_policy,
+            planned_tools=[item.get("public_name") for item in plan],
+            planned_endpoints=[target],
+        )
+        self._mission_plan = mission_plan
+        counts = {"skipped": len(plan)} if plan else {}
+        return {
+            "schema_version": "1.0",
+            "mission_id": mission_plan.mission_id,
+            "target": target,
+            "status": "failed",
+            "plan": plan,
+            "counts": counts,
+            "execution": {
+                "attempted": 0,
+                "failures": 0,
+                "error_rate": 0.0,
+                "scan_context_rejected": True,
+                "scan_context_error": reason,
+                "mission_cancelled": False,
+                "mission_timed_out": False,
+                "required_coverage_skips": [
+                    {
+                        "public_name": str(item.get("public_name") or ""),
+                        "reason": "scan_context_rejected",
+                        "skip_class": "policy_blocked",
+                    }
+                    for item in plan
+                ],
+            },
+            "coverage": {
+                "planned": len(plan),
+                "attempted": 0,
+                "completed": 0,
+                "skipped": len(plan),
+                "required_skipped": len(plan),
+                "optional_skipped": 0,
+                "required_coverage_status": "incomplete",
+                "skip_reasons": {"scan_context_rejected": len(plan)},
+                "skip_classes": {"policy_blocked": len(plan)},
+            },
+            "fanout": {
+                "discovered_endpoints": 0,
+                "scheduled_followups": 0,
+                "completed_followups": 0,
+                "max_depth_reached": 0,
+                "graph_updates": 0,
+            },
+            "phase2_context": self._phase2_runtime_config(mission_plan),
+            "trace": trace,
+            "results": [
+                json.loads(result.llm_summary())
+                for result in results
+            ],
+            "graph": {"status": "not_persisted", "reason": "scan_context_rejected"},
+            "source_count": 0,
+        }
+
     def execute(
         self,
         target: str,
@@ -2119,21 +2679,71 @@ class ReconOrchestrator:
         config, local_lab_bounds_applied = self._bounded_mission_config(target, session_id, config)
         local_lab_scope = self._explicit_local_lab_scope(target, session_id)
         self._waf_strategy = {}
-        plan = self.plan(target, session_id, selected_tools=selected_tools, approval_granted=approval_granted)
+        plan = self.plan(
+            target,
+            session_id,
+            selected_tools=selected_tools,
+            approval_granted=approval_granted,
+            _config_override=config,
+        )
+        # Local-lab limits are applied after the authoritative policy has been
+        # loaded.  This keeps the policy object and the legacy recon config in
+        # agreement even when a deployment has a broader global default.
+        if local_lab_bounds_applied and self._scan_policy is not None:
+            policy_values = self._scan_policy.to_dict(include_digest=False)
+            for key in (
+                "max_endpoints", "max_depth", "max_followups_per_endpoint",
+                "mission_timeout_seconds",
+            ):
+                if key in config:
+                    policy_values[key] = config[key]
+            self._scan_policy = load_scan_policy({"scan_policy": policy_values})
+            for item in plan:
+                self._stamp_plan_row(item)
+        if self._scan_context_error or self._scan_context is None:
+            return self._context_rejected_result(
+                target,
+                session_id,
+                plan,
+                self._scan_context_error or "scan_context_missing",
+                scope=scope,
+            )
         results: list[ToolResultV1] = []
         runner = self._runner()
         attempted = 0
         failures = 0
         error_threshold = float(config.get("stop_on_error_rate", 0.50) or 0.50)
-        max_runs = max(1, int(config.get("max_runs", 128) or 128))
-        mission_timeout_seconds = max(
-            0.01, float(config.get("mission_timeout_seconds", 1800) or 1800)
+        max_runs = max(
+            1,
+            int(getattr(self._scan_policy, "max_runs", config.get("max_runs", 128)) or 128),
         )
+        mission_timeout_seconds = max(
+            0.01,
+            float(getattr(self._scan_policy, "mission_timeout_seconds", config.get("mission_timeout_seconds", 1800)) or 1800),
+        )
+        try:
+            configured_timeout = float(config.get("mission_timeout_seconds"))
+        except (TypeError, ValueError):
+            configured_timeout = None
+        if configured_timeout is not None and 0 < configured_timeout < 1:
+            # Preserve the explicit sub-second deadline used by callers that
+            # test cancellation/timeout semantics; normal policies remain
+            # governed by the typed ScanPolicyV1 value.
+            mission_timeout_seconds = configured_timeout
         mission_started = time.monotonic()
         mission_deadline = mission_started + mission_timeout_seconds
-        max_endpoints = max(1, int(config.get("max_endpoints", 100) or 100))
-        max_depth = max(0, int(config.get("max_depth", 2) or 2))
-        max_followups = max(0, int(config.get("max_followups_per_endpoint", 8) or 8))
+        max_endpoints = max(
+            1,
+            int(getattr(self._scan_policy, "max_endpoints", config.get("max_endpoints", 100)) or 100),
+        )
+        max_depth = max(
+            0,
+            int(getattr(self._scan_policy, "max_depth", config.get("max_depth", 2)) or 2),
+        )
+        max_followups = max(
+            0,
+            int(getattr(self._scan_policy, "max_followups_per_endpoint", config.get("max_followups_per_endpoint", 8)) or 8),
+        )
         circuit_open = False
 
         selected = set(selected_tools) if selected_tools is not None else None
@@ -2159,7 +2769,25 @@ class ReconOrchestrator:
             if item.get("status") == "eligible"
         }
 
-        target_endpoint = self._same_origin_endpoint(target, target) or target
+        target_endpoint = scan_context_contains(self._scan_context, target)
+        if not target_endpoint:
+            return self._context_rejected_result(
+                target,
+                session_id,
+                plan,
+                "root_target_outside_scan_context",
+                scope=scope,
+            )
+        initial_mission_plan = build_mission_plan(
+            target,
+            self._scan_context,
+            self._attack_policy,
+            self._scan_policy,
+            planned_tools=[item.get("public_name") for item in plan],
+            planned_endpoints=[target_endpoint],
+        )
+        self._mission_plan = initial_mission_plan
+        self._mission_delta = None
         discovered: set[str] = {target_endpoint}
         task_queue: list[Dict[str, Any]] = []
         seen_tasks: set[tuple[str, str]] = set()
@@ -2172,6 +2800,35 @@ class ReconOrchestrator:
         mission_cancelled = False
         mission_timed_out = False
 
+        def record_skip(item: Dict[str, Any], task: Dict[str, Any], reason: str) -> ToolResultV1:
+            """Record a policy/scope skip in both result and mission trace."""
+            task_target_value = str(task.get("target") or target)
+            depth_value = int(task.get("depth", 0) or 0)
+            item.update(
+                status="skipped",
+                reason=reason,
+                skip_class=self._skip_class(reason),
+                coverage_required=self._coverage_required(item, local_lab_scope),
+            )
+            self._stamp_plan_row(item)
+            skipped_result = self._skip_result(item, task_target_value)
+            results.append(skipped_result)
+            self._persist_skip(session_id, skipped_result)
+            trace.append({
+                "sequence": len(trace) + 1,
+                "tool_run_id": skipped_result.tool_run_id,
+                "tool_name": str(item.get("public_name") or "unknown"),
+                "target": task_target_value,
+                "depth": depth_value,
+                "parent_tool_run_id": str(task.get("parent_tool_run_id") or ""),
+                "role": "followup" if depth_value else "seed",
+                "status": skipped_result.status,
+                "reason": reason,
+                "queue_remaining": len(task_queue),
+                **self._phase2_trace_fields(initial_mission_plan),
+            })
+            return skipped_result
+
         # Non-eligible initial capabilities are explicit records, never silent
         # omissions.  Eligible capabilities become deterministic FIFO tasks.
         for item in plan:
@@ -2179,6 +2836,19 @@ class ReconOrchestrator:
                 skipped = self._skip_result(item, target)
                 results.append(skipped)
                 self._persist_skip(session_id, skipped)
+                trace.append({
+                    "sequence": len(trace) + 1,
+                    "tool_run_id": skipped.tool_run_id,
+                    "tool_name": str(item.get("public_name") or "unknown"),
+                    "target": target,
+                    "depth": 0,
+                    "parent_tool_run_id": "",
+                    "role": "seed",
+                    "status": skipped.status,
+                    "reason": str(item.get("reason") or "not_scheduled"),
+                    "queue_remaining": len(task_queue),
+                    **self._phase2_trace_fields(initial_mission_plan),
+                })
                 continue
             task_queue.append({
                 "public_name": str(item["public_name"]),
@@ -2233,49 +2903,114 @@ class ReconOrchestrator:
             else:
                 item = task["plan_item"]
 
+            self._stamp_plan_row(item)
+
+            # Every dynamically discovered endpoint is revalidated against the
+            # immutable mission context immediately before policy evaluation.
+            # A URL that entered through untrusted tool text can never become a
+            # dispatch target merely because it was queued earlier.
+            if not scan_context_contains(self._scan_context, task_target):
+                record_skip(item, task, "scan_context_rejected")
+                continue
+
+            # Follow-up queues may be configured explicitly by an operator or
+            # may contain an endpoint discovered after the initial plan.  Do
+            # the applicability check again at dispatch time so a TLS tool can
+            # never receive a plain HTTP endpoint merely because it was added
+            # dynamically.
+            if name in TLS_RECON_TOOLS:
+                tls_state = _tls_target_state(task_target)
+                if tls_state["state"] != "applicable":
+                    reason = str(tls_state["reason"])
+                    item.update(
+                        status="unavailable" if tls_state["state"] == "invalid" else "skipped",
+                        reason=reason,
+                        skip_class=self._skip_class(reason),
+                        coverage_required=tls_state["state"] == "invalid",
+                    )
+                    skipped = self._skip_result(item, task_target)
+                    results.append(skipped)
+                    self._persist_skip(session_id, skipped)
+                    trace.append({
+                        "sequence": len(trace) + 1,
+                        "tool_run_id": skipped.tool_run_id,
+                        "tool_name": name,
+                        "target": task_target,
+                        "depth": depth,
+                        "parent_tool_run_id": str(task.get("parent_tool_run_id") or ""),
+                        "role": "followup" if depth else "seed",
+                        "status": skipped.status,
+                        "reason": reason,
+                        "queue_remaining": len(task_queue),
+                        **self._phase2_trace_fields(initial_mission_plan),
+                    })
+                    continue
+
+            if self._scan_policy is not None:
+                dispatch_state = {
+                    "attempted": attempted,
+                    "tool_count": len({
+                        str(entry.get("tool_name") or "")
+                        for entry in trace
+                        if entry.get("status") in {"succeeded", "partial", "failed"}
+                    }),
+                    "executed_tools": [
+                        str(entry.get("tool_name") or "")
+                        for entry in trace
+                        if entry.get("status") in {"succeeded", "partial", "failed"}
+                    ],
+                    "endpoint_count": len(discovered),
+                    "depth": depth,
+                    "followups_for_endpoint": sum(
+                        1 for entry in trace
+                        if entry.get("target") == task_target and entry.get("role") == "followup"
+                    ) + sum(
+                        1 for queued in task_queue
+                        if str(queued.get("target") or "") == task_target
+                        and int(queued.get("depth", 0) or 0) > 0
+                    ),
+                    "elapsed_seconds": time.monotonic() - mission_started,
+                }
+                allowed, policy_reason = enforce_at_dispatch(
+                    item,
+                    dispatch_state,
+                    self._scan_policy,
+                )
+                if not allowed:
+                    record_skip(item, task, policy_reason)
+                    continue
+
+            if self._attack_policy is not None:
+                lane = str(item.get("lane") or "").strip().lower()
+                if not attack_policy_allows(self._attack_policy, lane):
+                    record_skip(item, task, "attack_policy_disabled")
+                    continue
+
+            if self._technology_wirings:
+                allowed, wiring_reason = wiring_allows(
+                    self._technology_wirings,
+                    name,
+                    str(item.get("lane") or ""),
+                )
+                if not allowed:
+                    record_skip(item, task, wiring_reason or "tech_excluded")
+                    continue
+
             if circuit_open:
-                item.update(status="skipped", reason="recon_circuit_breaker_open")
-                skipped = self._skip_result(item, task_target)
-                results.append(skipped)
-                self._persist_skip(session_id, skipped)
+                record_skip(item, task, "recon_circuit_breaker_open")
                 continue
             if name != "waf_behavior_profile" and self._waf_suppresses(name):
-                item.update(status="skipped", reason="waf_strategy_suppressed")
-                skipped = self._skip_result(item, task_target)
-                results.append(skipped)
-                self._persist_skip(session_id, skipped)
-                trace.append({
-                    "sequence": len(trace) + 1,
-                    "tool_run_id": skipped.tool_run_id,
-                    "tool_name": name,
-                    "target": task_target,
-                    "depth": depth,
-                    "parent_tool_run_id": str(task.get("parent_tool_run_id") or ""),
-                    "role": "followup" if depth else "seed",
-                    "status": skipped.status,
-                    "reason": "waf_strategy_suppressed",
-                    "waf_profile_id": self._waf_strategy.get("profile_id", ""),
-                    "queue_remaining": len(task_queue),
-                })
+                record_skip(item, task, "waf_strategy_suppressed")
                 continue
             max_waf_requests = int(self._waf_strategy.get("max_requests_before_block", 0) or 0)
             if name != "waf_behavior_profile" and max_waf_requests and waf_actions >= max_waf_requests:
-                item.update(status="skipped", reason="waf_request_budget_reached")
-                skipped = self._skip_result(item, task_target)
-                results.append(skipped)
-                self._persist_skip(session_id, skipped)
+                record_skip(item, task, "waf_request_budget_reached")
                 continue
             if name != "waf_behavior_profile" and waf_circuit_open:
-                item.update(status="skipped", reason="waf_circuit_breaker_open")
-                skipped = self._skip_result(item, task_target)
-                results.append(skipped)
-                self._persist_skip(session_id, skipped)
+                record_skip(item, task, "waf_circuit_breaker_open")
                 continue
             if attempted >= max_runs:
-                item.update(status="skipped", reason="recon_run_budget_exhausted")
-                skipped = self._skip_result(item, task_target)
-                results.append(skipped)
-                self._persist_skip(session_id, skipped)
+                record_skip(item, task, "recon_run_budget_exhausted")
                 continue
 
             attempted += 1
@@ -2292,9 +3027,9 @@ class ReconOrchestrator:
                 else:
                     try:
                         tool = self.tool_resolver(capability)
-                        runtime_config = {
-                            "waf_strategy": dict(self._waf_strategy),
-                        } if self._waf_strategy else {}
+                        runtime_config = self._phase2_runtime_config(initial_mission_plan)
+                        if self._waf_strategy:
+                            runtime_config["waf_strategy"] = dict(self._waf_strategy)
                         result = runner.execute(
                             tool,
                             self.tool_kwargs(name, task_target, session_id, goal),
@@ -2343,6 +3078,8 @@ class ReconOrchestrator:
                             errors=[ToolErrorV1(code="recon_dispatch_error", message=str(exc))],
                         )
 
+            for key, value in self._phase2_trace_fields(initial_mission_plan).items():
+                result.metrics[key] = value
             results.append(result)
             if name != "waf_behavior_profile":
                 waf_actions += 1
@@ -2369,21 +3106,41 @@ class ReconOrchestrator:
                 "waf_profile_id": self._waf_strategy.get("profile_id", ""),
                 "waf_rate_limit": self._waf_strategy.get("rate_limit"),
                 "queue_remaining": len(task_queue),
+                **self._phase2_trace_fields(initial_mission_plan),
             })
 
-            # Refresh the graph after every completed task when enabled.  The
-            # final refresh below remains the source of the returned snapshot.
+            # Rebuild the pure Phase 2 source projection after every completed
+            # task.  Besides making incremental graph updates authoritative,
+            # this lets technology fingerprints observed by an early browser
+            # or HTTP task affect the next dispatch decision.
+            phase2_sources = self.knowledge_sources(
+                target,
+                plan,
+                results,
+                session_id=session_id,
+                scan_context=self._scan_context,
+                scan_policy=self._scan_policy,
+                attack_policy=self._attack_policy,
+                mission_plan=initial_mission_plan,
+                technology_wirings=self._technology_wirings,
+                session_directives=self._session_directives,
+            )
+            self._technology_wirings = list(phase2_sources.get("technology_wiring") or [])
             if session_id and incremental_graph_updates:
-                sources = self.knowledge_sources(target, plan, results, session_id=session_id)
-                graph_updates.append(self._compile_graph(session_id, target, sources, scope=scope))
+                graph_updates.append(self._compile_graph(session_id, target, phase2_sources, scope=scope))
 
             if circuit_open or depth >= max_depth or not followup_names:
                 continue
 
-            candidates = [
-                endpoint for endpoint in self.discovered_endpoints(result, target)
-                if endpoint not in discovered and len(discovered) < max_endpoints
-            ]
+            candidates = []
+            for endpoint in self.discovered_endpoints(result, target):
+                scoped_endpoint = scan_context_contains(self._scan_context, endpoint)
+                if (
+                    scoped_endpoint
+                    and scoped_endpoint not in discovered
+                    and len(discovered) < max_endpoints
+                ):
+                    candidates.append(scoped_endpoint)
             for endpoint in candidates:
                 if len(discovered) >= max_endpoints:
                     break
@@ -2444,6 +3201,7 @@ class ReconOrchestrator:
                     pending_item.update(status="skipped", reason=pending_reason)
                     pending_item.setdefault("skip_class", self._skip_class(pending_reason))
                     pending_item.setdefault("coverage_required", self._coverage_required(pending_item, local_lab_scope))
+                self._stamp_plan_row(pending_item)
                 skipped = self._skip_result(pending_item, str(pending.get("target") or target))
                 results.append(skipped)
                 self._persist_skip(session_id, skipped)
@@ -2458,9 +3216,41 @@ class ReconOrchestrator:
                     "status": skipped.status,
                     "reason": pending_reason,
                     "queue_remaining": len(task_queue),
+                    **self._phase2_trace_fields(initial_mission_plan),
                 })
 
-        sources = self.knowledge_sources(target, plan, results, session_id=session_id)
+        final_mission_plan = build_mission_plan(
+            target,
+            self._scan_context,
+            self._attack_policy,
+            self._scan_policy,
+            planned_tools=[item.get("public_name") for item in plan],
+            planned_endpoints=[target_endpoint, *sorted(discovered)],
+            parent_mission_id=initial_mission_plan.mission_id,
+        )
+        self._mission_plan = final_mission_plan
+        self._mission_delta = diff_mission_plan(
+            initial_mission_plan,
+            final_mission_plan,
+        )
+        sources = self.knowledge_sources(
+            target,
+            plan,
+            results,
+            session_id=session_id,
+            scan_context=self._scan_context,
+            scan_policy=self._scan_policy,
+            attack_policy=self._attack_policy,
+            mission_plan=final_mission_plan,
+            technology_wirings=self._technology_wirings,
+            session_directives=self._session_directives,
+        )
+        # Mission snapshots are control-plane metadata.  Keep them alongside
+        # the graph source projection so a persisted graph version can be
+        # traced back to the exact plan and re-audit delta that produced it.
+        sources["mission_plan"] = final_mission_plan.to_dict()
+        sources["mission_delta"] = self._mission_delta.to_dict()
+        sources["phase2_context"] = redact(self._phase2_runtime_config(final_mission_plan))
         if session_id:
             if incremental_graph_updates and graph_updates:
                 graph = self._compile_graph(session_id, target, sources, scope=scope)
@@ -2493,13 +3283,14 @@ class ReconOrchestrator:
         mission_status = (
             "cancelled" if mission_cancelled else
             "partial" if mission_timed_out else
+            "partial" if graph.get("status") == "failed" else
             "partial" if required_skips else
             "succeeded" if all(item.status not in {"failed", "partial"} for item in results)
             else "partial"
         )
         return {
             "schema_version": "1.0",
-            "mission_id": f"recon_{uuid.uuid4().hex}",
+            "mission_id": final_mission_plan.mission_id,
             "target": target,
             "status": mission_status,
             "plan": plan,
@@ -2526,6 +3317,12 @@ class ReconOrchestrator:
                 "skip_reasons": dict(sorted(skip_reasons.items())),
                 "skip_classes": dict(sorted(skip_classes.items())),
                 "required_coverage_skips": required_skips,
+                "scan_context_id": getattr(self._scan_context, "context_id", ""),
+                "scan_policy_id": getattr(self._scan_policy, "policy_id", ""),
+                "attack_policy_id": getattr(self._attack_policy, "policy_id", ""),
+                "mission_plan_id": final_mission_plan.mission_id,
+                "mission_delta_id": self._mission_delta.delta_id,
+                "scan_context_error": self._scan_context_error,
             },
             "coverage": {
                 "planned": len(plan),
@@ -2544,7 +3341,18 @@ class ReconOrchestrator:
                 "completed_followups": sum(1 for item in trace if item["role"] == "followup"),
                 "max_depth_reached": max_depth_reached,
                 "graph_updates": len(graph_updates),
+                "ajax_events_triggered": sum(
+                    int((item.metrics or {}).get("ajax_events_triggered", 0) or 0)
+                    for item in results
+                ),
+                "passive_waits": sum(
+                    int((item.metrics or {}).get("passive_waits", 0) or 0)
+                    for item in results
+                ),
             },
+            "phase2_context": redact(self._phase2_runtime_config(final_mission_plan)),
+            "mission_plan": final_mission_plan.to_dict(),
+            "mission_delta": self._mission_delta.to_dict(),
             "trace": trace,
             "results": summaries,
             "graph": graph,

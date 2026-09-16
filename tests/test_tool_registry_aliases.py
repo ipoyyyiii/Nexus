@@ -25,6 +25,10 @@ def test_approval_policy_is_explicit_for_legacy_probe_tools():
     assert get_tool_capability("graphql_tester").requires_approval is True
     assert get_tool_capability("open_redirect_scanner").requires_approval is True
     assert get_tool_capability("scan_sql_injection").side_effect_class == "approval_controlled"
+    # This detector uses GET-only reflection/browser checks.  Its approval
+    # checkpoint remains required, but it does not create durable state that
+    # needs a cleanup handler in the authorized local-lab matrix.
+    assert get_tool_capability("detect_xss_csrf").requires_cleanup is False
 
 
 def test_checkpoint_tools_have_explicit_policy_coverage():

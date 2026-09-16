@@ -25,6 +25,7 @@ from core.structured_contract import CandidateFindingV1, ObservationV1, ToolResu
 ProofDecision = Literal["validated", "disproven", "inconclusive"]
 OobStatus = Literal["not_applicable", "correlated", "missing", "stale", "ambiguous"]
 RetestStatus = Literal["fixed", "still_vulnerable", "inconclusive"]
+PROOF_ROLES = ("baseline", "negative_control", "test", "reproduction")
 
 
 def _now() -> str:
@@ -62,6 +63,9 @@ class ProofEvaluationV1(BaseModel):
     retest_ready: bool = False
     gates: List[ProofGateV1] = Field(default_factory=list)
     gaps: List[str] = Field(default_factory=list)
+    evidence_role_map: Dict[str, List[str]] = Field(default_factory=dict)
+    metadata_digest: str = ""
+    proof_version: str = "2.0"
     created_at: str = Field(default_factory=_now)
 
 
@@ -81,6 +85,11 @@ class RetestComparisonV1(BaseModel):
     fresh_observations: bool = False
     gates: List[ProofGateV1] = Field(default_factory=list)
     gaps: List[str] = Field(default_factory=list)
+    original_proof_id: str = ""
+    retest_proof_id: str = ""
+    shared_fingerprint_count: int = 0
+    fresh_observation_count: int = 0
+    proof_version: str = "2.0"
     created_at: str = Field(default_factory=_now)
 
 
@@ -144,6 +153,10 @@ class ProofPipeline:
         policy = self.validator.registry.get(decision.policy_id)
         required_roles = list(policy.mandatory_observation_roles) if policy else []
         observed_roles = sorted({item.role for item in linked})
+        evidence_role_map = {
+            role: sorted({item.observation_id for item in linked if item.role == role})
+            for role in sorted(set(required_roles) | set(PROOF_ROLES))
+        }
         gates: List[ProofGateV1] = []
 
         linked_ok = bool(candidate.observation_ids) and len(linked) == len(set(candidate.observation_ids))
@@ -185,9 +198,11 @@ class ProofPipeline:
             ))
 
         required_checks_pass = all(item.passed for item in decision.checks if item.required)
+        required_gates_pass = all(item.passed for item in gates if item.required)
         evidence_complete = bool(
             linked_ok
             and required_checks_pass
+            and required_gates_pass
             and decision.decision in {"validated", "disproven"}
             and all(role in observed_roles for role in required_roles)
         )
@@ -214,7 +229,17 @@ class ProofPipeline:
             retest_ready=retest_ready,
             gates=gates,
             gaps=gaps,
+            evidence_role_map=evidence_role_map,
+            metadata_digest=self._metadata_digest(candidate.metadata),
         )
+
+    @staticmethod
+    def _metadata_digest(metadata: Dict[str, Any]) -> str:
+        import hashlib
+        import json
+        return hashlib.sha256(
+            json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()[:40]
 
     @staticmethod
     def _oob_status(
@@ -225,6 +250,18 @@ class ProofPipeline:
         if policy_id != "ssrf.xxe_oob.v2":
             return "not_applicable"
         oob = [item for item in observations if item.role == "oob"]
+        statuses = {
+            str(item.metadata.get("correlation_status") or item.metadata.get("oob_status") or "").lower()
+            for item in oob
+            if item.metadata.get("correlation_status") or item.metadata.get("oob_status")
+        }
+        explicit_status = str(metadata.get("correlation_status") or metadata.get("oob_status") or "").lower()
+        if explicit_status in {"stale", "ambiguous", "missing"}:
+            return explicit_status  # type: ignore[return-value]
+        if "stale" in statuses:
+            return "stale"
+        if "ambiguous" in statuses:
+            return "ambiguous"
         correlation_ids = {
             str(item.metadata.get("correlation_id") or item.metadata.get("oob_correlation_id"))
             for item in oob
@@ -239,7 +276,15 @@ class ProofPipeline:
         attributed = bool(metadata.get("target_attributed")) or any(
             bool(item.metadata.get("target_attributed")) for item in oob
         )
-        return "correlated" if len(correlation_ids) == 1 and attributed else "missing"
+        freshness_declared = (
+            "fresh_callback_count" in metadata
+            or any("fresh_callback_count" in item.metadata for item in oob)
+        )
+        fresh = bool(metadata.get("fresh_callback_count")) or any(
+            bool(item.metadata.get("fresh_callback_count"))
+            for item in oob
+        )
+        return "correlated" if len(correlation_ids) == 1 and attributed and (fresh or not freshness_declared) else "missing"
 
     def compare_retest(
         self,
@@ -249,20 +294,32 @@ class ProofPipeline:
         original_decisions, original_proofs = self.evaluate(original, mode="autonomous", apply_status=False)
         retest_decisions, retest_proofs = self.evaluate(retest, mode="autonomous", apply_status=False)
         del original_decisions, retest_decisions
-        original_by_fp = {item.fingerprint: (item, proof) for item, proof in zip(original.candidate_findings, original_proofs)}
-        retest_by_fp = {item.fingerprint: (item, proof) for item, proof in zip(retest.candidate_findings, retest_proofs)}
+        original_by_fp = {item.fingerprint: (item, proof) for item, proof in zip(original.candidate_findings, original_proofs) if item.fingerprint}
+        retest_by_fp = {item.fingerprint: (item, proof) for item, proof in zip(retest.candidate_findings, retest_proofs) if item.fingerprint}
         common = sorted(set(original_by_fp) & set(retest_by_fp))
-        if len(common) != 1:
+        cardinality_gate = ProofGateV1(
+            gate_id="exactly_one_shared_fingerprint",
+            passed=len(common) == 1 and len(original_by_fp) == 1 and len(retest_by_fp) == 1,
+            reason=(
+                "Original and retest each contain exactly one candidate with one shared fingerprint."
+                if len(common) == 1 and len(original_by_fp) == 1 and len(retest_by_fp) == 1
+                else "Retest requires exactly one candidate in each result and exactly one shared fingerprint."
+            ),
+        )
+        if not cardinality_gate.passed:
             return RetestComparisonV1(
-                gaps=["Retest must contain exactly one candidate with the original fingerprint."],
+                shared_fingerprint_count=len(common),
+                gates=[cardinality_gate],
+                gaps=[cardinality_gate.reason],
             )
         fingerprint = common[0]
         original_candidate, original_proof = original_by_fp[fingerprint]
         retest_candidate, retest_proof = retest_by_fp[fingerprint]
         original_ids = set(original_proof.evidence_ids)
         retest_ids = set(retest_proof.evidence_ids)
-        fresh = bool(retest_ids) and original_ids.isdisjoint(retest_ids)
+        fresh = bool(retest_ids) and original_ids.isdisjoint(retest_ids) and len(retest_ids) == len(retest_proof.evidence_ids)
         gates = [
+            cardinality_gate,
             ProofGateV1(
                 gate_id="fingerprint_match",
                 passed=True,
@@ -308,6 +365,10 @@ class ProofPipeline:
             fresh_observations=fresh,
             gates=gates,
             gaps=gaps,
+            original_proof_id=original_proof.proof_id,
+            retest_proof_id=retest_proof.proof_id,
+            shared_fingerprint_count=len(common),
+            fresh_observation_count=len(retest_ids),
         )
 
 
@@ -315,6 +376,6 @@ proof_pipeline = ProofPipeline()
 
 
 __all__ = [
-    "ProofGateV1", "ProofEvaluationV1", "RetestComparisonV1",
+    "ProofGateV1", "ProofEvaluationV1", "RetestComparisonV1", "PROOF_ROLES",
     "ProofPipeline", "proof_pipeline",
 ]

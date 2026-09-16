@@ -1,6 +1,6 @@
 schema_version: "1.0"
 scorecard_id: nexus-world-class-web-pentest
-last_updated: "2026-09-08"
+last_updated: "2026-09-16"
 purpose: >-
   Evidence-backed scorecard for Nexus. It measures capability changes; it does
   not treat code volume, job completion, tool invocation, or candidate count as
@@ -1760,3 +1760,1169 @@ live_acceptance_records:
       - Provider-side inference still requires a fresh live completion and acceptance run.
       - Opaque remote inference cannot be forcibly killed from Python; unconfirmed calls are isolated and not retried on the same provider slot.
       - This checkpoint does not measure findings, recall, precision, or report export.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-QWEN-2026-09-08-RUN2
+    date: "2026-09-08"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: failed_gate_partial_progress
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: qwen3.8_hauhaucs_via_configured_kaggle_tunnel
+      target: http://host.docker.internal:8446/benchmark
+      job_id: "0208c85b-3f6f-4f55-8956-db3a19c14ead"
+      session_id: "46600f4f-eb66-4747-898b-05a428eff217"
+    configuration:
+      deterministic_fallback: false
+      reasoning_control_mode: ai_first
+      explicit_scope_session: true
+    live_evidence:
+      api_worker_readiness: passed
+      target_reachable_from_api_container: passed
+      provider_health: passed
+      provider_models: passed
+      executable_contract_smoke: passed
+      durable_reasoning_cycles: 3
+      durable_model_calls: 4
+      failed_model_calls: 2
+      authoritative_tool_runs: 2
+      successful_authoritative_tool_runs: 2
+      model_action_traces: 2
+      candidates: 0
+      validated_findings: 0
+      report_status: blocked
+      report_quality_status: review_required
+      report_quality_score: 0.3333
+      markdown_export_http_status: 200
+    gate:
+      provider_reachability: pass
+      ai_recon_contract: pass
+      canonical_recon_dispatch: pass
+      analysis_reasoning_reliability: fail
+      report_export_transport: pass
+      report_quality_gate: fail
+      live_1f: fail
+    failure_reasons:
+      - ai_reason_cycle_timed_out_twice_at_effective_180_seconds
+      - all_ai_providers_failed_in_analysis_cycle
+      - assessment_stopped_no_available_capabilities_after_analysis_failure
+    score_decision: unchanged
+    limitations:
+      - Zero findings are inconclusive because vulnerability analysis did not complete.
+      - This run proves recon action adherence, not full vulnerability coverage.
+      - The effective timeout remains 180 seconds and needs reconciliation with the phase-aware timeout design.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-PROVIDER-DIAGNOSTICS-2026-09-08
+    date: "2026-09-08"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: failed_gate_provider_side
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: qwen3.8_hauhaucs_via_configured_local_endpoint
+      target: authorized_local_owasp_benchmark_bridge
+      sync_transport_default: true
+      streaming_opt_in: false
+      latest_job_id: "dbbc189b-7bde-4bd2-b019-920fdd64e0fb"
+      latest_session_id: "ab3f669e-6f44-45d5-9cf4-45c2a9d727b9"
+    code_changes:
+      - no_information_gain_duplicate_action_guard
+      - explicit_raw_local_model_routing
+      - local_sync_transport_default
+      - provider_configurable_ai_retry_and_completion_budget
+    verification:
+      full_regression_tests: 411
+      full_regression_warnings: 9
+      python_compile: passed
+      yaml_parse: passed
+      git_diff_check: passed
+      provider_source_live_deployed: false
+    live_evidence:
+      provider_health_and_models: passed
+      local_endpoint_reached: passed
+      transport_mode: sync
+      provider_terminal_error: InternalServerError
+      provider_latency_seconds: 307.6
+      provider_output_bytes: 0
+      tool_runs: 0
+      candidates: 0
+      validated_findings: 0
+    gate:
+      routing: pass
+      transport_selection: pass
+      provider_completion: fail
+      live_1f: fail
+    score_decision: unchanged
+    limitations:
+      - Provider source changes require a fresh Kaggle deployment before retest.
+      - Zero findings are inconclusive because analysis never produced a usable completion.
+      - Health and model-list success do not prove executable reasoning success.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-PROVIDER-COMPATIBILITY-2026-09-09
+    date: "2026-09-09"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: source_fix_live_pending
+    comparable_to_baseline: false
+    change:
+      - cache_unsupported_chat_template_kwargs_capability
+      - preserve_grammar_json_structured_output_fallback
+      - expose_provider_compatibility_health_metadata
+    verification:
+      provider_source_compile: passed
+      yaml_parse: passed
+      git_diff_check: passed
+      live_deployment: pending
+    gate:
+      live_1f: not_proven
+    score_decision: unchanged
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-RERUN-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: partial_live_evidence
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: qwen3.8_hauhaucs_via_configured_local_endpoint
+      target: authorized_local_owasp_benchmark_bridge
+      transport: synchronous
+      ai_only_dispatch: true
+    verification:
+      full_regression_tests: 411
+      full_regression_warnings: 9
+      health_live: passed
+      health_ready: passed
+      provider_health_models_completion: passed
+    live_evidence:
+      forced_httpx_probe: succeeded
+      unconstrained_ai_cycle: persisted
+      unconstrained_optional_capability: typed_skipped
+      unconstrained_skip_reason: raw_network_disabled
+      constrained_ai_cycle: succeeded
+      constrained_model_calls: 1
+      constrained_model_action_traces: 1
+      constrained_httpx_probe: succeeded
+      session_id: "bdd862a6-745c-4570-868a-a501df6dee15"
+      job_id: "1432df1c-f120-4e29-9f18-309497a55bd7"
+      tool_run_id: "run_560690e0030c483496c7d1f3e3427eba"
+    gate:
+      ai_to_dispatch_read_only_path: pass
+      complete_1a_to_1f_acceptance: not_proven
+      recovery_cancellation_evidence_gate: not_retested
+      policy_aware_capability_selection: gap
+    score_decision: unchanged
+    limitations:
+      - This was a short foundation acceptance, not a full pentest.
+      - Zero findings are inconclusive and do not indicate target cleanliness.
+      - Overall Phase 1 remains partial until the complete 1A-1F gate is rerun.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-PROVIDER-URL-BLOCKED-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: blocked_provider_unproven
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: stale_local_qwen_ngrok_endpoint
+      provider_host: "6598-35-221-56-51.ngrok-free.app"
+      target: authorized_local_owasp_benchmark_bridge
+    verification:
+      provider_health: http_404
+      provider_models: http_404
+      provider_completion: http_404
+      full_regression_tests: 411
+      full_regression_warnings: 9
+    live_evidence:
+      session_id: "99f62b2d-bb17-4fa4-b4f2-aa44eef8af08"
+      job_id: "bb293c04-e5ea-4f79-81dd-a71c27ebf935"
+      cycle_id: "ai_recon_bb293c04-e5ea-4f79-81dd-a71c27ebf935"
+      provider_error: NotFoundError
+      model_output_bytes: 0
+      selected_actions: 0
+      tool_runs: 0
+    gate:
+      policy_filter_live_exercised: not_proven
+      provider_preflight: fail
+      live_1f: blocked
+    score_decision: unchanged
+    limitations:
+      - The provider endpoint was unavailable, so this run did not evaluate the new filter.
+      - Zero tool runs and zero findings are inconclusive.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-AI-DISPATCH-2026-09-13-RERUN
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: bounded_live_path_pass
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: updated_local_qwen_endpoint
+      target: authorized_local_owasp_benchmark_bridge
+      transport: synchronous
+      ai_only_dispatch: true
+    live_evidence:
+      session_id: "739ad5b0-ec51-4dd6-9aa8-43117b8521d0"
+      job_id: "2dd940e7-197b-4f73-bdc0-b3f27717e3a2"
+      cycle_id: "ai_recon_2dd940e7-197b-4f73-bdc0-b3f27717e3a2"
+      model_call_status: succeeded
+      model_action_trace_status: succeeded
+      selected_tool: httpx_probe
+      tool_run_id: "run_2533886dc0934364b99c8023dddbca98"
+      tool_status: succeeded
+      target_http_status: 200
+      tool_duration_seconds: 7.4
+      private_ip_rejection: false
+      raw_network_skip: false
+      provider_error: false
+    gate:
+      provider_preflight: pass
+      policy_aware_ai_selection: pass
+      ai_to_dispatch_read_only_path: pass
+      complete_1a_to_1f_acceptance: not_proven
+      recovery_cancellation_evidence_report: not_retested
+    score_decision: unchanged
+    limitations:
+      - Bounded one-action run; not a full pentest or complete 1A-1F gate.
+      - Zero findings are inconclusive and do not indicate target cleanliness.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-1F-FULL-RUN-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: failed_analysis_loop
+    comparable_to_baseline: false
+    provider_and_target:
+      provider: updated_local_qwen_endpoint
+      target: authorized_local_owasp_benchmark_bridge
+      ai_only_dispatch: true
+      deterministic_fallback: false
+    live_evidence:
+      session_id: "6ac53422-90a3-4218-9c9f-850de87f39f9"
+      job_id: "25609f6e-8d90-4b29-8111-bee6ac5ea436"
+      duration_seconds: 807.5
+      reasoning_cycles: 22
+      reasoning_cycles_succeeded: 21
+      reasoning_cycles_failed: 1
+      tool_runs: 19
+      tool_runs_succeeded: 7
+      tool_runs_cancelled: 12
+      candidates: 0
+      validated_findings: 0
+      report_status: review_required
+      report_quality_score: 0.3333
+      provider_preflight: pass
+      private_ip_rejection: false
+    gate:
+      full_1f_acceptance: fail
+      ai_reasoning_persistence: pass
+      multi_tool_dispatch: partial
+      branch_recovery_after_rejection: fail
+      capability_input_binding: fail
+      typed_tool_failure_semantics: fail
+    score_decision: unchanged
+    limitations:
+      - The run was cancelled after repeated rejected directory-bruteforce selections.
+      - The final failed reasoning cycle was cancellation-induced.
+      - Zero findings are inconclusive and do not indicate target cleanliness.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-CROSS-LAYER-AUDIT-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: cross_layer_gate_failed
+    audit_type: read_only
+    provider_or_target_executed: false
+    comparable_to_baseline: false
+    static_evidence:
+      regression_tests: 411
+      regression_failures: 0
+      warnings: 9
+      compileall: pass
+      registered_tools: 103
+      registry_issues: 0
+    gate:
+      deterministic_code_gate: pass
+      cross_layer_execution_contract: fail
+      live_1f_started: false
+      phase_1f: not_passed
+    blockers:
+      - planner_public_registry_name_mismatch
+      - executable_capability_input_and_precondition_metadata_missing
+      - legacy_error_normalization_can_create_success_shaped_results
+      - local_lab_directory_bruteforce_approval_false_positive
+      - rejected_or_unbindable_action_loop_not_terminally_suppressed
+      - phase_exception_can_return_success_from_run_phase1
+    score_decision: unchanged
+    limitations:
+      - This audit proves code and contract findings only; it does not prove provider or target behavior.
+      - The next live test is held until blockers are fixed and static checks are rerun.
+      - Zero findings remain inconclusive and do not indicate target cleanliness.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-SIX-GAP-FIX-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_contract_gate_passed_live_pending
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    implementation:
+      - canonical_planner_registry_names
+      - state_aware_capability_input_contracts_and_preconditions
+      - typed_legacy_failure_normalization
+      - local_lab_directory_enumeration_classification
+      - terminal_rejected_action_suppression
+      - explicit_phase_failure_propagation
+    static_evidence:
+      focused_tests: 85
+      regression_tests: 424
+      regression_failures: 0
+      warnings: 9
+      compileall: pass
+      compose_config: pass
+      registry_entries: 103
+      registry_issues: 0
+      model_capabilities_audited: 91
+      unbound_required_inputs: 0
+    runtime:
+      api_image_rebuilt: true
+      worker_image_rebuilt: true
+      api_healthy: true
+      worker_healthy: true
+      provider_preflight: not_run
+      target_execution: not_run
+    gate:
+      code_contract_gate: pass
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: pending_live_acceptance
+    score_decision: unchanged
+    limitations:
+      - Static and deterministic tests do not prove local-provider compatibility or live target behavior.
+      - Provider preflight and the full authorized live 1F run are still required.
+      - Zero findings remain inconclusive and do not indicate target cleanliness.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_acceptance_failed_closed
+    comparable_to_baseline: false
+    provider_or_target_executed: true
+    environment:
+      target: "http://host.docker.internal:8446/benchmark/"
+      target_note: "Temporary host-local HTTP bridge to the authorized OWASP Benchmark HTTPS container; stopped after the run."
+      session_id: "a88adce6-1fcd-4c38-bd28-35c1214ffe78"
+      job_id: "3e3c5221-bf35-43a7-9ab2-acf0eece32e6"
+      model_id: "dolphin3-cyber"
+    live_evidence:
+      duration_seconds: 2408.713588
+      reasoning_cycles: 49
+      reasoning_succeeded: 48
+      reasoning_failed: 1
+      final_reasoning_failure: "all_ai_providers_failed"
+      tool_runs: 57
+      tool_runs_succeeded: 54
+      tool_runs_failed: 3
+      candidates: 15
+      candidate_statuses:
+        inconclusive: 15
+      validated_findings: 0
+      open_evidence_gaps: 48
+      report_claims: 0
+      report_quality: 0.3333
+      claim_grounding_rate: 0.0
+      validated_candidate_evidence_rate: 0.0
+      redaction_gate: pass
+    gate:
+      provider_preflight: pass
+      live_job: error
+      canonical_analysis_phase: partial
+      complete_1a_to_1f_acceptance: fail
+      phase_1f: not_passed
+    integrity_findings:
+      - final_provider_failure_low_level_cause_not_persisted
+      - execution_trace_missing_live_cycles_and_actions
+      - candidate_evidence_ids_not_promoted_to_top_level
+      - validation_run_links_not_persisted
+      - tls_analyzer_targeted_plain_http_bridge
+    post_run_diagnostic:
+      provider_models_http: 200
+      provider_executable_completion_http: 200
+      provider_executable_completion_seconds: 12.13
+      interpretation: "Provider was reachable after failure, so transient provider/transport/runtime instability is likely but not proven."
+    score_decision: unchanged
+    limitations:
+      - This run proves real AI/tool execution but not a complete successful 1F acceptance.
+      - Inconclusive candidates and zero validated findings do not imply the target is clean.
+      - The temporary bridge was used only to reach the authorized local Benchmark and was stopped after testing.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-CODE-GATE-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_passed_live_pending
+    reference_commit: "977418e3 plus uncommitted working-tree changes"
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - six_audited_execution_foundation_gaps
+      - durable_trace_projection
+      - candidate_evidence_validation_readback
+      - tls_applicability
+      - report_export_artifact_integrity
+    implementation:
+      - canonical_planner_registry_names
+      - bindable_capability_inputs_and_preconditions
+      - typed_legacy_failure_normalization
+      - precise_local_lab_directory_approval
+      - terminal_repeated_rejection_suppression
+      - explicit_phase_failure_propagation
+      - durable_execution_trace_projection
+      - candidate_evidence_validation_fk_readback
+      - typed_tls_not_applicable_and_failure_results
+      - report_artifact_and_export_gates
+    static_evidence:
+      focused_tests: 80
+      regression_tests: 452
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      compose_config: pass
+      git_diff_check: pass
+    runtime:
+      api_image_rebuilt: true
+      worker_image_rebuilt: true
+      api_healthy: true
+      worker_healthy: true
+      health_live_http: 200
+      health_ready_http: 200
+      readiness_checks: pass
+    gate:
+      code_contract_gate: pass
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: pending_live_acceptance
+    score_decision: unchanged
+    limitations:
+      - The 1 GB service test runner exited 137 under full-suite memory pressure; an isolated 4 GB runner completed the same suite.
+      - No local provider or target was started for this code gate.
+      - Phase 1F live acceptance and rating require a fresh authorized live run.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-QWEN-RERUN-2026-09-13
+    date: "2026-09-13"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_execution_path_proven_validation_unproven
+    comparable_to_baseline: false
+    provider_or_target_executed: true
+    environment:
+      target: "http://host.docker.internal:8446/benchmark/"
+      target_note: "Authorized local OWASP Benchmark through a temporary HTTP bridge; bridge stopped after the run."
+      session_id: "4915176c-b445-4e84-bd0d-435677b59364"
+      job_id: "893224e2-5533-4bde-ae2f-9d1835a28775"
+      provider: "configured local Qwen/HauhauCS endpoint"
+      model_id: "dolphin3-cyber"
+      transport: synchronous
+      ai_only_dispatch: true
+      deterministic_fallback: false
+    live_evidence:
+      duration_seconds: 2522.236908
+      job_status: done
+      job_error_count: 0
+      target_preflight_http: 200
+      private_ip_rejected: 0
+      reasoning_cycles: 13
+      reasoning_cycles_succeeded: 13
+      model_calls: 13
+      reasoning_model_calls: 13
+      model_action_traces: 27
+      reasoning_actions: 27
+      dispatch_completed: 17
+      dispatch_accepted: 2
+      dispatch_blocked: 8
+      tool_runs_endpoint: 28
+      tool_runs_succeeded: 28
+      candidates: 0
+      validation_runs: 0
+      validated_findings: 0
+      open_evidence_gaps: 12
+      observations: 28
+      report_artifact_status: complete
+      report_status: review_required
+      report_quality: 0.3333
+      claim_grounding_rate: 0.0
+      validated_candidate_evidence_rate: 0.0
+      redaction_gate: pass
+      report_markdown_http: 200
+      report_export_markdown_http: 200
+    integrity:
+      execution_trace: complete
+      execution_trace_errors: []
+      execution_trace_query_errors: []
+      candidate_projection: ok
+      candidate_projection_errors: []
+    post_run_diagnosis:
+      root_cause: benchmark_testcase_traversal_and_recon_action_closure_gap
+      raw_index_http: 200
+      raw_index_anchor_count: 11
+      first_browser_root_link_count: 11
+      later_browser_root_link_count: 0
+      category_page_link_counts_observed: [59, 100]
+      repeated_root_level_actions:
+        sql_injection_scanner: 7
+        lfi_rfi_scanner: 7
+      sql_injection_result: safe_no_vulnerability_signal
+      lfi_result: no_findings
+      rfi_result: "200 canary warnings without remote-content or OOB proof"
+      blocked_capability_example: "capability requires explicit approval"
+      interpretation: >-
+        The planner did not convert discovered category/testcase URLs into
+        endpoint/parameter-specific hypotheses. Zero candidates reflect
+        missing testcase traversal and recon-to-action closure, compounded by
+        repetitive low-information AI selections; candidate projection itself
+        remained healthy.
+    gate:
+      provider_preflight: pass
+      target_transport: pass
+      ai_participation_and_durable_telemetry: pass
+      dynamic_dispatch_and_typed_tool_outcomes: pass
+      execution_trace_projection: pass
+      report_artifact_and_export: pass
+      candidate_validation_integrity: not_proven_no_candidates
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: not_passed
+    score_decision: unchanged
+    limitations:
+      - Zero candidates and zero validation runs mean the candidate-to-validation path was not exercised; they do not imply a clean target.
+      - Report grounding is zero and quality is 0.3333, so the output is not senior-review-ready.
+      - Authentication, business logic, exploitation/impact, and hidden-label recall were not evaluated by this execution-foundation run.
+      - The direct HTTPS Benchmark path remains incompatible with the current browser/TLS transport; the bridge proves local HTTP compatibility only.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-COVERAGE-HANDOFF-CODE-GATE-2026-09-14
+    date: "2026-09-14"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_passed_live_pending
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - recon_to_action_coverage_handoff
+      - durable_coverage_work_queue
+      - endpoint_and_parameter_binding
+      - AI_contract_and_provider_contract_alignment
+      - retry_requeue_and_outcome_accounting
+    implementation:
+      - durable_target_scoped_coverage_work_items
+      - queue_recovery_from_endpoints_coverage_request_templates_attack_surface_and_nested_observations
+      - exact_endpoint_ref_binding_for_executable_AI_actions
+      - controller_side_queue_id_attachment_and_lifecycle_persistence
+      - retryable_partial_failure_requeue_and_terminal_accounting
+      - provider_schema_and_smoke_contract_support_for_coverage_binding
+      - acceptance_metrics_for_unresolved_and_unaccounted_coverage_work
+    static_evidence:
+      focused_tests: 70
+      regression_tests: 461
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      compose_config: pass
+      git_diff_check: pass
+      docker_images_built:
+        pentest_ai_backend: true
+        nexus_worker: true
+    gate:
+      coverage_handoff_code_gate: pass
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: pending_live_acceptance
+    score_decision: unchanged
+    limitations:
+      - No local provider or target was started for this code gate.
+      - Provider executable-action behavior and queue completion still require a fresh authorized live run.
+      - This closes the execution-foundation handoff gap; it does not prove vulnerability recall, authenticated workflows, business logic, exploitation/impact, or hidden-label accuracy.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-DIRECT-BENCHMARK-2026-09-14
+    date: "2026-09-14"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_acceptance_failed
+    comparable_to_baseline: true
+    provider_or_target_executed: true
+    scope:
+      target: "https://host.docker.internal:8444/benchmark/"
+      target_note: "Allowlisted direct HTTPS Benchmark container; configured 8446 bridge was unavailable."
+      authorization_confirmed: true
+      deterministic_fallback: false
+      preset: full
+      autopilot: true
+    evidence:
+      session_id: "29bed80a-8700-4d6f-bf85-66639fa4d50d"
+      job_id: "7ed4dca7-7770-4995-bc7a-7834d34d094a"
+      duration_seconds: 47.698725
+      provider_models_http: 200
+      target_http: 200
+      job_status: error
+      recon_status: partial
+      tool_error_count: 3
+      reasoning_cycles: 1
+      successful_model_calls: 1
+      model_action_traces: 1
+      selected_tool: "SSL/TLS Analyzer"
+      tool_attempts: 3
+      candidates: 0
+      validation_runs: 0
+      validated_findings: 0
+      report_artifact_status: complete
+      report_status: review_required
+      report_quality: 0.3333
+      claim_grounding_rate: 0.0
+      candidate_projection: ok
+    diagnosis:
+      root_cause: legacy_tls_analyzer_not_port_aware
+      error: "[Errno 101] Network is unreachable"
+      implementation: "tools/custom_tools.py uses socket.create_connection((domain, 443), timeout=5)"
+      interpretation: "Provider and AI contract succeeded; the selected legacy tool could not reach the authorized Benchmark on port 8444, and fail-closed recon prevented analysis."
+    gate:
+      provider_reachability: pass
+      ai_participation: pass
+      durable_action_trace: pass
+      target_transport_preflight: pass
+      recon_execution: fail
+      vulnerability_analysis: not_run
+      candidate_validation_integrity: not_exercised
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: not_passed
+    score_decision: unchanged
+    known_limitations:
+      - Zero candidates and validation runs are inconclusive; they do not mean the Benchmark is clean.
+      - Authentication, business logic, exploitation/impact, and hidden-label recall were not reached.
+      - Next fix must make local TLS capability port-aware/guarded or remove the incompatible legacy analyzer from the AI capability set, then rerun equivalently.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-OUTCOME-REDUCTION-CODE-GATE-2026-09-14
+    date: "2026-09-14"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_passed_live_pending
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - independent_tool_phase_job_acceptance_statuses
+      - partial_job_inspectability
+      - fail_closed_integrity_and_provider_errors
+      - explicit_retry_recovery_lineage
+      - durable_acceptance_event_and_workflow_finalization
+    implementation:
+      - pure_execution_outcome_reducer
+      - completed_with_gaps_for_optional_execution_failures
+      - hard_failure_precedence_for_integrity_and_provider_contract_failures
+      - recovery_parent_target_tool_and_session_identity_checks
+      - worker_repository_for_phase1_acceptance_persistence
+      - partial_workflow_action_finalization
+      - existing_coverage_evidence_and_report_gates_retained
+    static_evidence:
+      focused_tests: 43
+      regression_tests: 493
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      yaml_parse: pass
+      compose_config: pass
+      git_diff_check: pass
+      docker_images_built:
+        pentest_ai_backend: true
+        nexus_worker: true
+    gate:
+      execution_outcome_code_gate: pass
+      retry_recovery_contract: pass
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: pending_live_acceptance
+    score_decision: unchanged
+    limitations:
+      - No provider or target was executed for this code gate.
+      - Live Phase 1F must still prove provider participation, queue closure, durable traces, evidence grounding, and candidate-validation behavior.
+      - Green regression tests do not establish vulnerability recall, authenticated/business-logic coverage, exploitation/impact, or hidden-label accuracy.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-FULL-DIRECT-BENCHMARK-2026-09-14
+    date: "2026-09-14"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_acceptance_failed
+    comparable_to_baseline: true
+    provider_or_target_executed: true
+    scope:
+      target: "https://host.docker.internal:8444/benchmark/"
+      target_note: "Allowlisted direct HTTPS Benchmark endpoint; configured 8446 bridge was unavailable."
+      authorization_confirmed: true
+      deterministic_fallback: false
+      preset: full
+      autopilot: true
+    evidence:
+      session_id: "406cad07-bc26-499b-a419-86b07b5bc3f6"
+      job_id: "2c448c64-d685-4ffc-8383-4e76b122f087"
+      provider_models_http: 200
+      provider_completion_http: 200
+      target_http: 200
+      job_status: partial
+      acceptance_status: fail
+      hard_tool_errors: 0
+      partial_tool_runs: 0
+      reasoning_cycles: 15
+      successful_model_calls: 15
+      model_action_traces: 16
+      durable_tool_runs: 13
+      candidates: 3
+      inconclusive_candidates: 3
+      validation_runs: 3
+      canonical_validations: 0
+      validated_findings: 0
+      report_artifact_status: complete
+      report_status: review_required
+      report_quality: 0.3333
+      claim_grounding_rate: 0.0
+      validated_evidence_rate: 0.0
+    coverage:
+      queue_total: 270
+      queue_completed: 1
+      queue_unresolved: 269
+      queue_failed: 0
+      queue_blocked: 0
+      generic_endpoint_tested_rows: 164
+      accounting_mismatch: true
+    gate:
+      preflight_ready: pass
+      no_private_ip_rejection: pass
+      required_tools_no_failed_runs: pass
+      scheduled_tools_no_partial_runs: pass
+      skip_diagnostics_typed: pass
+      retry_recovery_durable: fail
+      ai_cycles_durable: pass
+      ai_calls_durable: pass
+      model_action_traces_durable: pass
+      model_dispatch_outcomes_durable: pass
+      dynamic_execution_proven: pass
+      coverage_work_queue_accounted: fail
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: not_passed
+    diagnosis:
+      primary: coverage_queue_not_closed
+      secondary:
+        - blocked_action_repeated_without_replanning
+        - candidate_validation_not_canonical
+        - evidence_hypotheses_not_grounded
+        - coverage_readback_mismatch
+      interpretation: "Provider reachability and execution mechanics passed; the remaining failure is coverage/actionability/validation accounting, not evidence that the target is clean."
+    score_decision: unchanged
+    known_limitations:
+      - Zero validated findings are inconclusive because the canonical validation path did not promote any candidate.
+      - Authentication, business logic, exploitation/impact, and hidden-label recall were not evaluated by this Phase 1 gate.
+      - Queue lifecycle, blocked-action replanning, and canonical validation require code work and a fresh equivalent live run.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-BLOCKER-CLOSURE-CODE-GATE-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - coverage_queue_accounting
+      - pre_dispatch_rejection_lineage
+      - ai_replan_after_dispatch_rejection
+      - terminal_suppression_loop_control
+      - conditional_retry_recovery_acceptance
+    implementation:
+      - separate_unaccounted_from_unresolved_queue_debt
+      - do_not_double_count_inconclusive_work
+      - durable_queue_diagnostics_for_pre_dispatch_rejections
+      - runtime_ai_feedback_for_rejection_reason_and_action_signature
+      - one_bounded_replan_for_new_rejection_then_repeat_stop
+      - recovery_gate_not_applicable_without_retryable_failure
+    static_evidence:
+      targeted_tests: 73
+      full_regression_tests: 497
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      yaml_parse: pass
+      compose_config: pass
+      docker_images_built:
+        pentest_ai_backend: true
+        nexus_worker: true
+      git_diff_check: pass
+    gate:
+      code_gate: pass
+      live_1f: not_run_by_instruction
+      complete_1a_to_1f_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live job was started in this pass.
+      - A live run must still prove that the AI selects and executes the remaining queue, closes coverage, and produces canonical evidence/validation.
+      - The prior zero validated findings remain inconclusive and do not indicate a clean target or vulnerability recall.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-ACCEPTANCE-DIRECT-BENCHMARK-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_attempt_cancelled_no_progress
+    comparable_to_baseline: false
+    provider_or_target_executed: true
+    session_id: b93cdbda-3fc7-4a52-b63d-74d459687ca2
+    job_id: 267aba7e-2270-4566-bfc6-4717ec7d8391
+    environment:
+      operating_system: macOS
+      runtime: docker-compose
+      target: https://host.docker.internal:8444/benchmark/
+      configured_bridge: http://host.docker.internal:8446/benchmark/
+      configured_bridge_status: unavailable
+      provider_model_id: dolphin3-cyber
+      deterministic_fallback: false
+      direct_target_http: 200
+    metrics:
+      duration_seconds: 1482
+      reasoning_cycles: 47
+      reasoning_model_calls: 47
+      model_action_traces: 46
+      dispatch_outcomes: 46
+      tool_runs: 47
+      successful_tool_runs: 1
+      failed_tool_runs: 46
+      typed_error_counts:
+        private_ip_rejected: 46
+      observations: 1
+      candidates: 0
+      validation_runs: 0
+      validation_checks: 0
+      validation_traces: 0
+      acceptance_events: 0
+      trace_integrity: complete
+      candidate_projection: ok
+      report_status: not_ready_cancelled
+    gate:
+      provider_participation_durable: pass
+      ai_action_trace_durable: pass
+      dispatch_outcome_durable: pass
+      typed_tool_failure_durable: pass
+      local_target_reachable_outside_tool_boundary: pass
+      local_lab_scope_applied_at_tool_boundary: fail
+      real_recon_evidence_produced: fail
+      no_non_retryable_failure_loop: fail
+      candidates_and_validation: not_proven
+      report_ready: not_applicable_cancelled
+      complete_1a_to_1f_acceptance: not_proven
+      phase_1f: not_passed
+    diagnosis:
+      primary: local_lab_scope_not_propagated_to_safety_kernel
+      secondary:
+        - repeated_terminal_private_ip_rejection_not_stopping_ai_loop
+        - phase_narrative_success_not_inheriting_underlying_tool_failure
+        - no_evidence_reached_candidate_validation
+      interpretation: >-
+        The AI provider participated and durable failure accounting worked, but
+        every real tool dispatch was rejected before evidence collection. Zero
+        candidates is inconclusive and does not mean the target is clean.
+    score_decision: unchanged
+    known_limitations:
+      - The run was cancelled after confirmed no-progress; it did not reach the acceptance event or a reportable terminal result.
+      - Coverage closure, vulnerability recall, canonical validation, and report quality were not measurable in this attempt.
+      - A future live run must prove that the authorized local-lab rule reaches the same safety boundary used by every tool.
+
+  - id: PHASE1-SCOPE-PROPAGATION-UNIFICATION-P0-CODE-GATE-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - unified_lab_authorization_definition
+      - caller_flag_removal_kernel_sole_egress_authority
+      - frontend_backend_hostname_alignment
+      - session_setup_fail_fast
+      - phase_narrative_status_inheritance
+      - terminal_failure_fast_stop
+    implementation:
+      - is_local_lab_scope_and_is_authorized_lab_target_single_truth
+      - issue_preapproval_fail_closed_without_explicit_session_rule
+      - recon_mission_delegates_to_shared_scope
+      - structured_runner_and_browser_guard_stop_passing_allow_private
+      - session_create_rejects_local_target_without_private_opt_in
+      - phase_narrative_inherits_authoritative_status
+      - consecutive_terminal_policy_scope_stop_threshold_5
+      - idle_counter_resets_only_on_success
+    static_evidence:
+      targeted_tests: 50
+      full_regression_tests: 500
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      yaml_parse: pass
+      git_diff_check: pass
+      docker_images_built:
+        nexus_p0_verify: true
+    gate:
+      code_gate: pass
+      live_1f: not_run_no_provider_or_target_started
+      complete_1a_to_1f_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live job was started in this pass.
+      - A live run must still prove zero private_ip_rejected, queue closure, canonical evidence/validation, and report readiness.
+      - The prior zero validated findings remain inconclusive and do not indicate a clean target or vulnerability recall.
+
+  - id: PHASE1-P1-HARDENING-CODE-GATE-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - guarded_transport_audit_and_facade_gaps
+      - tls_port_honesty_and_raw_network_skip
+      - provider_routing_preflight
+      - live_like_lab_end_to_end
+    implementation:
+      - dns_call_sites_moved_to_guarded_dns_resolver
+      - ast_gate_against_raw_transport_imports
+      - scan_port_raw_network_gated_signal
+      - recon_target_reports_gated_ports
+      - describe_model_routing_plus_cycle1_unresolved_event
+      - ephemeral_fixture_real_runner_kernel_mission_gates
+    static_evidence:
+      targeted_tests: 11
+      full_regression_tests: 506
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      git_diff_check: pass
+      docker_images_built:
+        nexus_p1_verify: true
+    gate:
+      code_gate: pass
+      live_1f: not_run_no_provider_or_target_started
+      complete_1a_to_1f_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live job was started in this pass.
+      - P0+P1 audit code work is complete; the live 1F run is the remaining proof.
+      - The prior zero validated findings remain inconclusive and do not indicate a clean target or vulnerability recall.
+
+  - id: PHASE1-P2-GATE-REALISM-CODE-GATE-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - dynamic_execution_information_gain
+      - queue_closure_realism
+    implementation:
+      - proven_requires_session_gain_plus_phase_real_work
+      - failed_blocked_treated_as_accounted_debt
+      - bounded_lab_measured_35_items_vs_300_unbounded
+    static_evidence:
+      targeted_tests: 8
+      full_regression_tests: 508
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      git_diff_check: pass
+      docker_images_built:
+        nexus_p2_verify: true
+    gate:
+      code_gate: pass
+      live_1f: not_run_no_provider_or_target_started
+      complete_1a_to_1f_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live job was started in this pass.
+      - P0+P1+P2 audit code work is complete; the live 1F run is the remaining proof.
+      - The prior zero validated findings remain inconclusive and do not indicate a clean target or vulnerability recall.
+
+  - id: PHASE1-CONTRACT-CEILING-FIX-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - search_depth_contract_ceiling
+      - unclamped_model_counters_and_scores
+      - telemetry_list_bloat
+      - bounded_acceptance_config
+    implementation:
+      - branch_and_cycle_depth_clamped_to_100
+      - attempt_fallback_latency_and_score_clamps
+      - max_cycles_sentinel_excluded_from_readback
+      - telemetry_caps_500_and_feedback_200
+      - max_cycles_40_timeout_2700s_threshold_5
+    static_evidence:
+      full_regression_tests: 511
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      git_diff_check: pass
+      docker_images_built:
+        nexus_p1fix_verify: true
+    gate:
+      code_gate: pass
+      live_1f: not_run_fresh_bounded_rerun_pending
+      complete_1a_to_1f_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live job was started in this pass.
+      - The crash evidence comes from live run de7d94cd (cycle 101, search_depth=101).
+      - The prior findings remain inconclusive and do not indicate a clean target or vulnerability recall.
+
+  - id: PHASE1-EXECUTION-FOUNDATION-LIVE-PASS-2026-09-15
+    date: "2026-09-15"
+    phase: "Phase 1"
+    sub_phase: "Execution Foundation"
+    status: live_pass_verified
+    comparable_to_baseline: false
+    provider_or_target_executed: true
+    session_id: 3dca1c21-4134-4342-8f74-121c46221046
+    job_id: cfad0931-88d0-4be1-8db7-9c7ef2b4c395
+    run_by: codex
+    verified_by: independent_supabase_readback
+    environment:
+      operating_system: macOS
+      runtime: docker-compose
+      target: https://host.docker.internal:8444/benchmark/
+      deterministic_fallback: false
+    metrics:
+      tool_runs: 43
+      successful_tool_runs: 43
+      failed_tool_runs: 0
+      typed_error_codes: 0
+      private_ip_rejected: 0
+      reasoning_cycles: 42
+      reasoning_model_calls: 42
+      model_action_traces: 41
+      observations: 90
+      candidates: 6
+      candidates_inconclusive: 6
+      validated_findings: 0
+      validation_runs_linked: 94
+      coverage_queue_total: 3
+      coverage_queue_completed: 3
+      report_narratives: 1
+      report_artifact: complete
+    gate:
+      phase1_acceptance_event: pass
+      checks_passed: 16
+      checks_failed: 0
+      complete_1a_to_1f_acceptance: proven
+      phase_1f: passed
+    scope_honesty:
+      tools_exercised: 4
+      queue_items: 3
+      note: narrow-surface foundation pass; Phases 2-7 unproven
+    score_decision: phase_status_pass_capability_scores_unchanged
+    known_limitations:
+      - Only 4 tools and a 3-item queue; recon breadth unproven.
+      - 94 validation runs all inconclusive (53 unsupported policy); validation depth unproven.
+      - Report quality review_required 0.3333 with 0.0 grounding; senior-review quality unproven.
+      - Zero validated findings are inconclusive and do not indicate a clean target.
+
+  - id: PHASE2-AI-NATIVE-ARCHITECTURE-CODE-GATE-2026-09-16
+    date: "2026-09-16"
+    phase: "Phase 2"
+    sub_phase: "AI-native Architecture"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - role_aware_routing_and_tool_surfaces
+      - dynamic_context_completion_and_retry
+      - scan_attack_mission_session_and_insertion_context
+      - typed_identity_business_logic_race_oob_retest_and_proof
+      - adaptive_loop_controls_and_plan_patches
+      - fixed_order_reasoning_envelope_and_registry_harness
+    implementation:
+      - p2_a_through_p2_g_plan_items_implemented
+      - dedicated_xpath_ldap_nosql_validation_policies
+      - request_response_only_family_signals
+      - title_summary_only_signal_rejected
+      - missing_any_import_fixed_after_collection_failure
+    static_evidence:
+      focused_phase2_tests: 30
+      focused_proof_injection_subset: 17
+      full_regression_tests: 560
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      compileall: pass
+      yaml_parse: pass
+      compose_config: pass
+      git_diff_check: pass
+      docker_build: pass
+      docker_services: [pentest-ai-backend, nexus-worker]
+      audit_packet_template: docs/audits/phase2/AUDIT_PACKET.md
+      audit_result_template: docs/audits/phase2/result.json
+      audit_manifest_template: docs/audits/phase2/evidence_manifest.json
+      runtime_preflight:
+        recreated: true
+        backend_health: healthy
+        worker_health: healthy
+        restart_count: 0
+        health_live_http: 200
+        health_ready_http: 200
+        readiness_checks: [config, supabase, durable_schema, phase1_acceptance_schema]
+    gate:
+      code_gate: pass
+      live_phase2: not_run_no_provider_or_target_started
+      phase2_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live Phase 2 job was started in this pass.
+      - Live role traces, adaptive recovery, proof quality, and coverage are not yet proven.
+
+  - id: PHASE2-PUNCHLIST-CLOSURE-2026-09-16
+    date: "2026-09-16"
+    phase: "Phase 2"
+    sub_phase: "AI-native architecture"
+    status: code_gate_verified_live_not_run
+    comparable_to_baseline: false
+    provider_or_target_executed: false
+    scope:
+      - role_surface_restore
+      - validator_refiner_bindability
+      - admit_fail_closed
+      - oob_policy_wiring
+      - yaml_policy_blocks
+      - graphql_param_budgets
+      - ai_backed_reflector
+      - gateway_retry_fewshot_role
+      - role_lock_tests
+      - matrix_scope_correction
+    implementation:
+      - naabu_log_csv_back_in_surfaces_denied_26
+      - infer_no_cleanup_for_log_csv_scanners
+      - validator_10_bindable_refiner_shares_planner
+      - stamped_unresolvable_denied_legacy_kept_unstamped_bounded
+      - insertion_points_in_test_blind_ssrf_log4j_oob_rce
+      - attack_policy_scan_policy_ajax_max_events_in_yaml
+      - graphql_dos_injection_policy_gated_param_wordlist_capped
+      - call_reflector_via_build_chat_llm_with_fallback
+      - role_in_xml_exact_copy_fewshots_minimal_repair_variant
+      - test_reasoning_roles_6_tests
+    static_evidence:
+      full_regression_tests: 566
+      regression_failures: 0
+      warnings: 9
+      warning_note: "Existing fpdf2 deprecation warnings"
+      git_diff_check: pass
+    gate:
+      code_gate: pass
+      live_phase2: not_run_no_provider_or_target_started
+      phase2_acceptance: not_proven
+    score_decision: unchanged
+    known_limitations:
+      - No provider, target, or live Phase 2 job was started in this pass.
+      - Selector vocab, delta, anonymous control, G4 names remain non-blocking polish.

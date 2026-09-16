@@ -15,6 +15,7 @@ from core.detection_validation_v2 import (
     ValidationPolicyV2,
     ValidationTraceV2,
 )
+from core.persistence_retry import execute_with_persistence_retry
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,12 @@ class DetectionValidationRepository:
     def __init__(self, supabase: Any):
         self.sb = supabase
 
+    @staticmethod
+    def _execute(operation: Any) -> Any:
+        """Retry only the idempotent/read operations used by validation."""
+
+        return execute_with_persistence_retry(operation)
+
     def save_policy(self, policy: ValidationPolicyV2) -> None:
         self.sb.table("validation_policy_versions").upsert({
             "policy_id": policy.policy_id,
@@ -109,12 +116,13 @@ class DetectionValidationRepository:
     def _candidate_exists(self, candidate_id: str) -> bool:
         try:
             rows = (
-                self.sb.table("candidate_findings")
-                .select("candidate_id")
-                .eq("candidate_id", candidate_id)
-                .limit(1)
-                .execute()
-                .data
+                self._execute(
+                    lambda: self.sb.table("candidate_findings")
+                    .select("candidate_id")
+                    .eq("candidate_id", candidate_id)
+                    .limit(1)
+                    .execute()
+                ).data
                 or []
             )
         except Exception as exc:
@@ -145,11 +153,13 @@ class DetectionValidationRepository:
 
     def _write(self, table_name: str, row: Dict[str, Any], *, conflict: str, candidate_id: str, validation_run_id: str) -> None:
         try:
-            self.sb.table(table_name).upsert(
-                row,
-                on_conflict=conflict,
-                ignore_duplicates=True,
-            ).execute()
+            self._execute(
+                lambda: self.sb.table(table_name).upsert(
+                    row,
+                    on_conflict=conflict,
+                    ignore_duplicates=True,
+                ).execute()
+            )
         except Exception as exc:
             if self._is_foreign_key_error(exc):
                 raise ValidationForeignKeyError(
@@ -168,13 +178,14 @@ class DetectionValidationRepository:
     def _verify_validation_run(self, validation_run_id: str, candidate_id: str, decision: str) -> None:
         try:
             rows = (
-                self.sb.table("validation_runs")
-                .select("validation_run_id,candidate_id,decision")
-                .eq("validation_run_id", validation_run_id)
-                .eq("candidate_id", candidate_id)
-                .limit(1)
-                .execute()
-                .data
+                self._execute(
+                    lambda: self.sb.table("validation_runs")
+                    .select("validation_run_id,candidate_id,decision")
+                    .eq("validation_run_id", validation_run_id)
+                    .eq("candidate_id", candidate_id)
+                    .limit(1)
+                    .execute()
+                ).data
                 or []
             )
         except Exception as exc:

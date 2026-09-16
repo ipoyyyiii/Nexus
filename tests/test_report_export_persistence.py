@@ -75,6 +75,31 @@ def test_durable_terminal_state_wins_over_stale_process_local_job(tmp_path, monk
     assert resolved == "# durable report\n"
 
 
+def test_completed_with_gaps_report_is_exportable(tmp_path, monkeypatch):
+    job_id = "job-report-partial"
+    report_path = tmp_path / "partial-report.md"
+    report_path.write_text("# Partial report\n\nreview required\n", encoding="utf-8")
+    partial = _done_durable_job(job_id, str(report_path))
+    partial["application_status"] = "partial"
+    partial["summary"] = {
+        "job_outcome": "completed_with_gaps",
+        "acceptance_status": "fail",
+    }
+
+    monkeypatch.setattr(api, "jobs", {})
+    monkeypatch.setattr(api, "REPORT_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        api,
+        "durable_execution_repository",
+        DurableJobStub(partial),
+    )
+
+    job, resolved = api._resolve_report_for_export(job_id)
+
+    assert job["application_status"] == "partial"
+    assert resolved.startswith("# Partial report")
+
+
 def test_export_endpoint_supports_markdown_alias_and_preserves_full_report(tmp_path, monkeypatch):
     job_id = "job-report-markdown"
     report = "# Full persisted report\n\n" + ("not truncated\n" * 500)

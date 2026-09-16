@@ -1,0 +1,54 @@
+{
+  "schema_version": "nexus.phase2.audit-environment.v1",
+  "packet_status": "TEMPLATE_NOT_EVIDENCE",
+  "captured_at": null,
+  "host": {
+    "operating_system": null,
+    "architecture": null,
+    "python_version": null,
+    "git_version": null,
+    "docker_version": null
+  },
+  "repository": {
+    "path_redacted": null,
+    "commit_sha": null,
+    "working_tree": null,
+    "compose_project": null
+  },
+  "services": {
+    "pentest_ai_backend": {
+      "image": null,
+      "container": null,
+      "health": null,
+      "restart_count": null
+    },
+    "nexus_worker": {
+      "image": null,
+      "container": null,
+      "health": null,
+      "restart_count": null
+    }
+  },
+  "provider": {
+    "provider_id": null,
+    "model_id": null,
+    "endpoint_origin_redacted": null,
+    "transport": null,
+    "contract_version": null,
+    "api_key_present": null
+  },
+  "target": {
+    "profile": null,
+    "origin_redacted": null,
+    "authorization_reference": null
+  },
+  "configuration_presence": {
+    "deterministic_fallback": null,
+    "reasoning_mode": null,
+    "provider_base_url_present": null,
+    "supabase_configured": null,
+    "oob_configured": null
+  },
+  "tool_versions": {},
+  "notes": []
+}

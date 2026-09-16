@@ -244,3 +244,62 @@ def test_phase1_acceptance_reconciles_recovered_provider_attempt_and_cycle():
     assert result["status"] == "pass"
     assert next(item for item in result["checks"] if item["name"] == "ai_cycles_durable")["passed"]
     assert next(item for item in result["checks"] if item["name"] == "ai_calls_durable")["passed"]
+
+
+def _queue_payload(items):
+    summary = {
+        "total": len(items),
+        "runnable": sum(1 for i in items if i["status"] in {"queued", "requeue", "inconclusive"}),
+        "in_progress": sum(1 for i in items if i["status"] == "in_progress"),
+        "failed": sum(1 for i in items if i["status"] == "failed"),
+        "blocked": sum(1 for i in items if i["status"] == "blocked"),
+        "inconclusive": sum(1 for i in items if i["status"] == "inconclusive"),
+    }
+    return {"summary": summary, "items": items}
+
+
+def test_queue_closure_passes_with_failed_items_accounted():
+    from core.phase1_acceptance import evaluate_phase1_acceptance
+
+    items = [
+        {"work_item_id": "w1", "status": "completed"},
+        {"work_item_id": "w2", "status": "failed"},
+        {"work_item_id": "w3", "status": "blocked"},
+    ]
+    result = evaluate_phase1_acceptance(
+        preflight={"api_ready": True, "worker_ready": True, "target_ready": True, "provider_ready": True},
+        tool_runs=[],
+        reasoning_cycles=[{"cycle_id": "c1", "status": "succeeded"}],
+        model_calls=[{"call_id": "m1", "status": "succeeded"}],
+        model_action_traces=[{"trace_id": "t1", "cycle_id": "c1"}],
+        candidates=[],
+        report={"report_quality": {"status": "ready", "quality_score": 1.0, "redaction_leaks": 0}},
+        dynamic_execution_proven=True,
+        coverage_queue=_queue_payload(items),
+        coverage_required=True,
+    )
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["coverage_work_queue_accounted"]["passed"] is True
+
+
+def test_queue_closure_fails_with_runnable_remaining():
+    from core.phase1_acceptance import evaluate_phase1_acceptance
+
+    items = [
+        {"work_item_id": "w1", "status": "completed"},
+        {"work_item_id": "w2", "status": "queued"},
+    ]
+    result = evaluate_phase1_acceptance(
+        preflight={"api_ready": True, "worker_ready": True, "target_ready": True, "provider_ready": True},
+        tool_runs=[],
+        reasoning_cycles=[{"cycle_id": "c1", "status": "succeeded"}],
+        model_calls=[{"call_id": "m1", "status": "succeeded"}],
+        model_action_traces=[{"trace_id": "t1", "cycle_id": "c1"}],
+        candidates=[],
+        report={"report_quality": {"status": "ready", "quality_score": 1.0, "redaction_leaks": 0}},
+        dynamic_execution_proven=True,
+        coverage_queue=_queue_payload(items),
+        coverage_required=True,
+    )
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["coverage_work_queue_accounted"]["passed"] is False

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from core.browser_workflow_contract import (
@@ -11,6 +13,7 @@ from core.browser_workflow_contract import (
     InvariantEvaluationV1,
 )
 from core.structured_contract import CandidateFindingV1
+from core.redact import redact
 
 
 RULE_REGISTRY = {
@@ -25,6 +28,59 @@ RULE_REGISTRY = {
     "separation_of_duties",
     "cross_session_consistency",
 }
+
+EFFECT_CONTRACT_ROLES = (
+    "baseline",
+    "negative_control",
+    "test",
+    "reproduction",
+    "cleanup",
+)
+
+
+def _effect_count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _has_measured_effect(row: Dict[str, Any]) -> bool:
+    return bool(
+        _effect_count(row.get("effect_count")) > 0
+        or row.get("state_changed")
+        or row.get("impact_marker")
+        or row.get("effect_id")
+        or row.get("effect_digest")
+        or row.get("server_effect_digest")
+    )
+
+
+def _safe_effect_row(row: Any) -> Dict[str, Any]:
+    """Keep effect evidence typed and redactable at the producer boundary."""
+    source = dict(row or {}) if isinstance(row, dict) else {}
+    safe: Dict[str, Any] = {
+        "state_digest": str(source.get("state_digest") or source.get("server_state_digest") or ""),
+        "effect_digest": str(source.get("effect_digest") or source.get("server_effect_digest") or ""),
+        "effect_id": str(source.get("effect_id") or ""),
+        "effect_count": _effect_count(source.get("effect_count")),
+        "state_changed": bool(source.get("state_changed")),
+        "impact_marker": redact(str(source.get("impact_marker") or ""))[:200] if source.get("impact_marker") else "",
+        "clean_context": bool(source.get("clean_context")),
+        "verified": bool(source.get("verified") or source.get("cleanup_verified")),
+        "cleanup_verified": bool(source.get("cleanup_verified") or source.get("verified")),
+        "evidence_ids": sorted({str(item) for item in source.get("evidence_ids", []) if item}),
+        "identity_id": redact(str(source.get("identity_id") or ""))[:200],
+        "auth_context_id": redact(str(source.get("auth_context_id") or ""))[:200],
+        "entity_fingerprint": str(source.get("entity_fingerprint") or ""),
+        "transition_ids": sorted({str(item) for item in source.get("transition_ids", []) if item}),
+    }
+    return safe
+
+
+def _effect_contract_digest(bundle: Dict[str, Dict[str, Any]]) -> str:
+    payload = json.dumps(bundle, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:40]
 
 
 def _field(state: Dict[str, Any], path: str) -> Any:
@@ -127,6 +183,7 @@ class BusinessInvariantEngine:
         transitions: Optional[Iterable[Dict[str, Any]]] = None,
         runs: Optional[Iterable[Dict[str, Any]]] = None,
         observations: Optional[Iterable[Dict[str, Any]]] = None,
+        effect_bundle: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[InvariantEvaluationV1, Optional[CandidateFindingV1]]:
         transitions = list(transitions or [])
         runs = list(runs or [])
@@ -158,6 +215,23 @@ class BusinessInvariantEngine:
         if not evaluator:
             return self._inconclusive(invariant, f"Unsupported deterministic rule: {invariant.rule_type}.")
         decision, checks, reason, evidence_ids = evaluator(rule, transitions, runs, observations)
+        effect_evaluation: Optional[Dict[str, Any]] = None
+        if effect_bundle is not None:
+            bundle = {
+                role: dict(effect_bundle.get(role) or {})
+                for role in EFFECT_CONTRACT_ROLES
+            }
+            effect_evaluation = self.evaluate_effect_contract(**{
+                "baseline": bundle["baseline"],
+                "control": bundle["negative_control"],
+                "test": bundle["test"],
+                "reproduction": bundle["reproduction"],
+                "cleanup": bundle["cleanup"],
+            })
+            if decision == "violated" and effect_evaluation["decision"] != "validated":
+                decision = "inconclusive"
+                reason = "Business invariant violation lacks a complete typed effect contract."
+                evidence_ids = sorted(set(evidence_ids + effect_evaluation["evidence_ids"]))
         score = 1.0 if decision == "violated" else (0.9 if decision == "satisfied" else 0.0)
         evaluation = InvariantEvaluationV1(
             invariant_id=invariant.invariant_id,
@@ -168,6 +242,19 @@ class BusinessInvariantEngine:
             checks=checks,
             evidence_ids=sorted(set(evidence_ids)),
             run_ids=sorted({str(run.get("run_id", "")) for run in runs if run.get("run_id")}),
+            graph_id=getattr(invariant, "graph_id", ""),
+            workflow_matrix_id=getattr(invariant, "workflow_matrix_id", ""),
+            compiler_version=getattr(invariant, "compiler_version", "1.1"),
+            input_digest=hashlib.sha256(json.dumps({
+                "invariant": invariant.model_dump(mode="json"),
+                "transitions": transitions,
+                "runs": runs,
+                "observations": observations,
+            }, sort_keys=True, default=str).encode("utf-8")).hexdigest(),
+            cleanup_status=(
+                "verified" if effect_evaluation and effect_evaluation["effect_bundle"]["cleanup"].get("verified")
+                else "unknown"
+            ),
         )
         candidate = None
         if decision == "violated":
@@ -192,6 +279,17 @@ class BusinessInvariantEngine:
                     "identity_ids": list(invariant.required_identity_ids),
                     "reproduced": bool(rule.get("reproduced", False)),
                     "cleanup_verified": bool(rule.get("cleanup_verified", False)),
+                    "evidence_roles": sorted({
+                        str(item.get("role", ""))
+                        for item in observations
+                        if item.get("role")
+                    }),
+                    "typed_effects": bool(effect_bundle),
+                    "effect_contract_digest": _effect_contract_digest({
+                        key: _safe_effect_row(value)
+                        for key, value in (effect_bundle or {}).items()
+                    }) if effect_bundle else "",
+                    "effect_contract": effect_evaluation["effect_bundle"] if effect_evaluation else {},
                 },
             ).ensure_fingerprint()
             evaluation.candidate_id = candidate.candidate_id
@@ -327,6 +425,13 @@ class BusinessInvariantEngine:
         fixtures and runtime adapters so benchmark behavior cannot diverge from
         production validation semantics.
         """
+        rows = {
+            "baseline": _safe_effect_row(baseline),
+            "negative_control": _safe_effect_row(control),
+            "test": _safe_effect_row(test),
+            "reproduction": _safe_effect_row(reproduction),
+            "cleanup": _safe_effect_row(cleanup),
+        }
         checks: List[Dict[str, Any]] = []
         evidence: List[str] = []
 
@@ -337,27 +442,56 @@ class BusinessInvariantEngine:
             evidence.extend(ids)
             checks.append({"check_id": name, "passed": bool(passed), "reason": reason, "evidence_ids": sorted(set(ids))})
 
-        add("baseline_present", bool(baseline.get("state_digest")), "Baseline state digest is required.", baseline)
-        add("control_present", bool(control.get("state_digest")), "Negative control state digest is required.", control)
-        add("test_effect_measured", bool(test.get("effect_count", 0) or test.get("state_changed") or test.get("impact_marker")), "Test must contain a server-side effect or measurable state change.", test)
+        add("baseline_present", bool(rows["baseline"].get("state_digest")), "Baseline state digest is required.", rows["baseline"])
+        add("control_present", bool(rows["negative_control"].get("state_digest")), "Negative control state digest is required.", rows["negative_control"])
+        add("test_effect_measured", _has_measured_effect(rows["test"]), "Test must contain a server-side effect or measurable state change.", rows["test"])
         add(
             "clean_reproduction",
             bool(
-                reproduction.get("clean_context")
-                and (reproduction.get("effect_count", 0) or reproduction.get("impact_marker"))
+                rows["reproduction"].get("clean_context")
+                and _has_measured_effect(rows["reproduction"])
             ),
             "Impact must reproduce from a clean context.",
-            reproduction,
+            rows["reproduction"],
         )
-        add("cleanup_verified", bool(cleanup.get("verified")), "Cleanup verification is mandatory.", cleanup)
-        control_safe = not bool(control.get("impact_marker")) and int(control.get("effect_count", 0) or 0) == 0
-        add("negative_control_safe", control_safe, "Control must not create the measured effect.", control)
+        add("cleanup_verified", bool(rows["cleanup"].get("verified")), "Cleanup verification is mandatory.", rows["cleanup"])
+        control_safe = not _has_measured_effect(rows["negative_control"])
+        add("negative_control_safe", control_safe, "Control must not create the measured effect.", rows["negative_control"])
+
+        for role in EFFECT_CONTRACT_ROLES:
+            add(
+                f"{role}_evidence_linked",
+                bool(rows[role].get("evidence_ids")),
+                f"Typed effect role '{role}' must link to evidence.",
+                rows[role],
+            )
+
+        entity_fingerprints = {
+            str(row.get("entity_fingerprint"))
+            for row in rows.values()
+            if row.get("entity_fingerprint")
+        }
+        if entity_fingerprints:
+            add(
+                "same_entity",
+                len(entity_fingerprints) == 1,
+                "All typed effect rows must describe the same entity fingerprint.",
+                *rows.values(),
+            )
         passed = all(item["passed"] for item in checks)
         return {
             "decision": "validated" if passed else "inconclusive",
             "checks": checks,
             "evidence_ids": sorted(set(evidence)),
-            "evidence_complete": bool(checks) and all(bool(item["evidence_ids"]) for item in checks if item["check_id"] != "negative_control_safe"),
+            "evidence_complete": bool(checks) and all(bool(item["evidence_ids"]) for item in checks),
+            "typed": True,
+            "required_roles": list(EFFECT_CONTRACT_ROLES),
+            "effect_bundle": rows,
+            "contract_digest": _effect_contract_digest(rows),
+            "missing_roles": [
+                role for role in EFFECT_CONTRACT_ROLES
+                if not rows[role].get("evidence_ids")
+            ],
         }
 
     def _allowed_transition(self, rule, transitions, runs, observations):

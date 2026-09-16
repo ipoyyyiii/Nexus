@@ -220,7 +220,7 @@ class TargetKnowledgeGraphEngine:
             raw.get("reference_id") or raw.get("id") or raw.get("candidate_id")
             or raw.get("workflow_id") or raw.get("fingerprint")
             or raw.get("capability_id") or raw.get("operation_id")
-            or raw.get("semantic_id") or ""
+            or raw.get("semantic_id") or raw.get("insertion_id") or ""
         ).strip()
         if not reference_id:
             raise KnowledgeGraphError(f"{node_type} source requires reference_id.")
@@ -392,6 +392,11 @@ class TargetKnowledgeGraphEngine:
             "candidates": "candidate", "findings": "finding", "capabilities": "capability", "cleanups": "cleanup",
             "auth_surfaces": "auth_surface", "session_transitions": "session_transition",
             "workflow_prerequisites": "prerequisite",
+            # Phase 2C observations are intentionally graph-visible but are
+            # never candidate/finding nodes.  Insertion points are inputs to
+            # later validators and remain untested until an authorized phase
+            # explicitly sends a request through the guarded transport.
+            "passive_findings": "observation", "insertion_points": "input",
         }
         contradictions: Dict[str, ContradictionSetV1] = {}
         for source_name, default_type in source_map.items():

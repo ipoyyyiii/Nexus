@@ -1,4 +1,5 @@
 from core.tool_transport import guarded_requests as requests
+import hashlib
 import json
 import time
 from core.tool_decorator import langchain_tool as tool
@@ -7,7 +8,7 @@ from core.checkpoint import require_approval
 from tools.custom_tools import exec_logger
 from core.rate_limiter import rate_limiter
 from core.auth_store import auth_get, auth_post
-from core.auth_store import get_auth_kwargs
+from core.structured_contract import CandidateFindingV1, ObservationV1, ToolErrorV1, ToolResultV1
 
 try:
     import urllib3
@@ -39,6 +40,66 @@ def _local_lab_non_destructive_mode() -> bool:
         return bool(context and context.authorized_lab_mode)
     except Exception:
         return False
+
+
+def _session_metrics(target_url: str) -> tuple[dict, object]:
+    """Resolve the exact auth context without copying credential values."""
+    from core.session_rules import attach_session_to_kwargs
+
+    try:
+        from core.identity_context import get_execution_context
+        context = get_execution_context()
+    except Exception:
+        context = None
+    raw = {
+        "session_id": getattr(context, "session_id", "") if context else "",
+        "identity_id": getattr(context, "identity_id", "") if context else "",
+        "auth_context_id": getattr(context, "auth_context_id", "") if context else "",
+        "header_names": ["Content-Type"],
+    }
+    _, directive = attach_session_to_kwargs(_domain_of(target_url), raw)
+    projection = directive.to_dict()
+    return {
+        "protocol": "graphql",
+        "parser_context": "graphql",
+        "session": projection,
+        "session_action": directive.action,
+        "interaction_log": [{
+            "type": "session_attach",
+            "action": directive.action,
+            "domain": directive.domain,
+            "reason": directive.reason,
+            "session_id": directive.session_id,
+            "identity_id": directive.identity_id,
+            "auth_context_id": directive.auth_context_id,
+            "header_names": list(directive.header_names),
+            "cookie_names": list(directive.cookie_names),
+        }],
+    }, directive
+
+
+def _graphql_result(
+    target_url: str,
+    status: str,
+    summary: str,
+    metrics: dict,
+    *,
+    observations: list[ObservationV1] | None = None,
+    candidates: list[CandidateFindingV1] | None = None,
+    errors: list[ToolErrorV1] | None = None,
+) -> ToolResultV1:
+    return ToolResultV1(
+        tool_name="graphql_tester",
+        category="protocol_surface",
+        target=target_url,
+        status=status,
+        inputs_redacted={"target_url": target_url},
+        summary=summary,
+        observations=observations or [],
+        candidate_findings=candidates or [],
+        metrics=metrics,
+        errors=errors or [],
+    )
 
 
 GRAPHQL_PATHS = [
@@ -78,8 +139,6 @@ INTROSPECTION_QUERY = """
 def _detect_graphql(base_url: str) -> list:
     """Auto-detect GraphQL endpoints."""
     found = []
-    domain = _domain_of(base_url)
-    auth_kw = get_auth_kwargs(domain)
     for path in GRAPHQL_PATHS:
         try:
             rate_limiter.wait(_domain_of(base_url))
@@ -90,7 +149,6 @@ def _detect_graphql(base_url: str) -> list:
                 url,
                 json={"query": "{ __typename }"},
                 headers={"Content-Type": "application/json"},
-                **auth_kw,
                 timeout=5,
                 verify=False,
             )
@@ -604,9 +662,52 @@ def graphql_tester(target_url: str) -> str:
     Args:
         target_url: Base URL target (contoh: https://target.com)
     """
-    if check_cancelled(exec_logger): return "EKSEKUSI DIBATALKAN: job di-cancel oleh user."
+    session_metrics, directive = _session_metrics(target_url)
+    if getattr(directive, "action", "") in {"block_expired", "require_refresh"}:
+        action = getattr(directive, "action", "require_refresh")
+        return _graphql_result(
+            target_url,
+            "failed",
+            "GraphQL testing did not run because the selected session context is not usable.",
+            session_metrics,
+            errors=[ToolErrorV1(
+                code="session_expired" if action == "block_expired" else "session_refresh_required",
+                message="Explicit session identity/auth context is required.",
+            )],
+        )
+    if check_cancelled(exec_logger):
+        return _graphql_result(
+            target_url,
+            "cancelled",
+            "GraphQL testing cancelled before dispatch.",
+            session_metrics,
+            errors=[ToolErrorV1(code="cancelled", message="job cancelled by user")],
+        )
 
     local_lab_safe_mode = _local_lab_non_destructive_mode()
+    try:
+        from core.attack_policy import allows as _policy_allows
+        from core.attack_policy import load_attack_policy as _load_attack_policy
+        from core.config_loader import get_config as _get_policy_config
+
+        _attack_policy = _load_attack_policy(_get_policy_config())
+    except Exception:
+        _attack_policy = None
+
+    def _policy_allows(category: str) -> bool:
+        if _attack_policy is None:
+            return True
+        try:
+            return bool(_policy_allows(_attack_policy, category))
+        except Exception:
+            return True
+
+    # Batch/depth/DoS probes are destructive-adjacent: skip them when the lab
+    # is non-destructive OR the attack policy disables the dos category.
+    destructive_gated = local_lab_safe_mode or not _policy_allows("dos")
+    # Injection probes (SQLi/NoSQLi/XSS/SSRF) stay explicit-approval-only AND
+    # policy-gated on the injection category.
+    injection_gated = local_lab_safe_mode or not _policy_allows("injection")
     approval_context = (
         "Read-only GraphQL probes: endpoint detection, introspection, field "
         "suggestion, bounded ID enumeration, subscription handshake, and "
@@ -622,21 +723,33 @@ def graphql_tester(target_url: str) -> str:
         exec_logger=exec_logger,
     )
     if not approved:
-        return "TEST DIBATALKAN: human-in-the-loop approval rejected atau timeout."
+        return _graphql_result(
+            target_url,
+            "cancelled",
+            "GraphQL testing cancelled: approval rejected or timed out.",
+            session_metrics,
+            errors=[ToolErrorV1(code="approval_rejected", message="approval rejected or timed out")],
+        )
 
     exec_logger.add_log("GraphQL Tester", "START", f"Starting GraphQL testing on {target_url}")
-
-    # Inject auth session jika ada
-    from urllib.parse import urlparse
-    domain = urlparse(target_url).netloc.split(":")[0].lower()
-    auth_kwargs = get_auth_kwargs(domain)
 
     # Step 1: Detect endpoint
     exec_logger.add_log("GraphQL Tester", "PROCESSING", "Detecting GraphQL endpoints")
     endpoints = _detect_graphql(target_url)
 
     if not endpoints:
-        return f"[+] Not found GraphQL endpoint on {target_url}. Target kemungkinan pake REST API."
+        session_metrics.update({
+            "endpoint_count": 0,
+            "graphql_endpoint_found": False,
+            "operations": [],
+            "coverage": [],
+        })
+        return _graphql_result(
+            target_url,
+            "succeeded",
+            f"No GraphQL endpoint was found on {target_url}.",
+            session_metrics,
+        )
 
     endpoint = endpoints[0]
     exec_logger.add_log("GraphQL Tester", "SUCCESS", f"Testing endpoint: {endpoint}")
@@ -648,8 +761,9 @@ def graphql_tester(target_url: str) -> str:
     introspection = _test_introspection(endpoint)
 
     # The following probes are intentionally omitted from unattended local
-    # lab runs.  They are still available after an explicit human approval.
-    if local_lab_safe_mode:
+    # lab runs and from any run whose attack policy disables the dos
+    # category. They are still available after an explicit human approval.
+    if destructive_gated:
         exec_logger.add_log(
             "GraphQL Tester",
             "SKIPPED",
@@ -698,8 +812,8 @@ def graphql_tester(target_url: str) -> str:
         all_findings.append(stitching)
 
     # Injection payloads include state-changing SQL, SSRF, and reflected-XSS
-    # probes, so they remain explicit-approval-only.
-    if local_lab_safe_mode:
+    # probes, so they remain explicit-approval-only and policy-gated.
+    if injection_gated:
         exec_logger.add_log(
             "GraphQL Tester",
             "SKIPPED",
@@ -749,7 +863,7 @@ def graphql_tester(target_url: str) -> str:
     # ── GRAPHQL-COP CONFIRMATION STEP ─────────────────────────────────────────
     # graphql-cop is a third-party active probe set; keep it behind explicit
     # approval for the same reason as the injection/depth probes above.
-    if not local_lab_safe_mode and not check_cancelled(exec_logger):
+    if not injection_gated and not check_cancelled(exec_logger):
         exec_logger.add_log("GraphQL Tester", "PROCESSING", "Running graphql-cop for additional testing")
         try:
             from core.tool_transport import guarded_subprocess as subprocess
@@ -830,4 +944,122 @@ def graphql_tester(target_url: str) -> str:
             "were deferred because they require explicit approval.\n"
         )
 
-    return output
+    operation_id = "op_" + hashlib.sha256(
+        f"graphql|POST|{endpoint}".encode()
+    ).hexdigest()[:24]
+    endpoint_observation = ObservationV1(
+        role="external",
+        kind="graphql_endpoint",
+        summary="GraphQL endpoint was detected by a protocol probe.",
+        target_url=endpoint,
+        method="POST",
+        metadata={
+            "protocol": "graphql",
+            "parser_context": "graphql",
+            "operation_id": operation_id,
+            "operation_ref": endpoint,
+            "session_action": session_metrics.get("session_action", "anonymous"),
+        },
+    )
+    observations = [endpoint_observation]
+    observations.append(ObservationV1(
+        role="test",
+        kind="graphql_introspection",
+        summary=("GraphQL introspection response was available." if introspection.get("vulnerable") else "GraphQL introspection was not available."),
+        target_url=endpoint,
+        method="POST",
+        metadata={
+            "protocol": "graphql",
+            "parser_context": "graphql",
+            "operation_id": operation_id,
+            "introspection_enabled": bool(introspection.get("vulnerable")),
+            "type_count": len(introspection.get("type_names") or []),
+        },
+    ))
+    for finding in all_findings:
+        finding_type = str(finding.get("type") or "graphql_signal")[:120]
+        observations.append(ObservationV1(
+            role="test",
+            kind="graphql_probe",
+            summary=f"GraphQL probe produced a candidate signal: {finding_type}.",
+            target_url=endpoint,
+            method="POST",
+            response_excerpt=str(finding.get("detail") or "")[:1000],
+            metadata={
+                "protocol": "graphql",
+                "parser_context": "graphql",
+                "operation_id": operation_id,
+                "finding_type": finding_type,
+                "semantic_result": "candidate_only",
+            },
+        ))
+    candidate_findings: list[CandidateFindingV1] = []
+    if introspection.get("vulnerable"):
+        candidate_findings.append(CandidateFindingV1(
+            title="GraphQL introspection exposure candidate",
+            vuln_type="graphql_introspection",
+            severity="MEDIUM",
+            target_url=endpoint,
+            method="POST",
+            injection_point="graphql_introspection",
+            status="suspected",
+            confidence_score=0.55,
+            confidence_reasons=["The protocol probe observed an introspection response; validation is still required."],
+            observation_ids=[observations[1].observation_id],
+            metadata={
+                "protocol": "graphql",
+                "operation_id": operation_id,
+                "validation_required": True,
+                "semantic_result": "candidate_only",
+            },
+        ))
+    for observation, finding in zip(observations[2:], all_findings):
+        candidate_findings.append(CandidateFindingV1(
+            title=finding.get("type") or "GraphQL security signal",
+            vuln_type="graphql_security_signal",
+            severity=str(finding.get("severity") or "INFO").upper(),
+            target_url=endpoint,
+            method="POST",
+            injection_point="graphql",
+            status="suspected",
+            confidence_score=0.5,
+            confidence_reasons=["Protocol probe signal; deterministic validation and reproduction are required."],
+            observation_ids=[observation.observation_id],
+            metadata={
+                "protocol": "graphql",
+                "operation_id": operation_id,
+                "validation_required": True,
+                "semantic_result": "candidate_only",
+            },
+        ))
+    session_metrics.update({
+        "endpoint_count": len(endpoints),
+        "graphql_endpoint_found": True,
+        "operation_id": operation_id,
+        "operations": [{
+            "operation_id": operation_id,
+            "protocol": "graphql",
+            "origin": endpoint,
+            "operation_ref": endpoint,
+            "method": "POST",
+            "side_effect_class": "read",
+            "identity_id": (session_metrics.get("session") or {}).get("identity_id", ""),
+            "auth_context_id": (session_metrics.get("session") or {}).get("auth_context_id", ""),
+        }],
+        "coverage": [{
+            "coverage_id": "pcov_" + hashlib.sha256(operation_id.encode()).hexdigest()[:24],
+            "operation_id": operation_id,
+            "protocol": "graphql",
+            "parser_context": "graphql",
+            "status": "tested",
+        }],
+        "candidate_count": len(candidate_findings),
+    })
+    return _graphql_result(
+        target_url,
+        "cancelled" if check_cancelled(exec_logger) else "succeeded",
+        output,
+        session_metrics,
+        observations=observations,
+        candidates=candidate_findings,
+    )

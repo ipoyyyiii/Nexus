@@ -22,10 +22,38 @@ _URL_RE = re.compile(r"https?://[^\s)\]}>'\"]+", re.IGNORECASE)
 _MUTATING_ACTION_RE = re.compile(
     r"\b(?:delete|drop|truncate|destroy|shutdown|wipe|format|"
     r"denial[- ]of[- ]service|\bdos\b|credential[ -]?stuffing|"
-    r"password[ -]?spray|brute[ -]?force|reverse[ -]?shell|"
+    r"password[ -]?spray|reverse[ -]?shell|"
     r"persistence|exfiltrat(?:e|ion)|ransom|upload)\b",
     re.IGNORECASE,
 )
+_BRUTE_FORCE_RE = re.compile(r"\bbrute[ -]?force\b", re.IGNORECASE)
+_CREDENTIAL_BRUTE_FORCE_RE = re.compile(
+    r"\b(?:(?:credential|password|account|user)s?|login|auth(?:entication)?)[ -]?"
+    r"brute[ -]?force\b"
+    r"|\bbrute[ -]?force[ -]?"
+    r"(?:(?:credential|password|account|user)s?|login|auth(?:entication)?)\b",
+    re.IGNORECASE,
+)
+_DIRECTORY_ENUMERATION_RE = re.compile(
+    r"\b(?:directory|directories|dir|path)\s+brute[ -]?force\b"
+    r"|\bbrute[ -]?force\s+(?:directory|directories|dir|path)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_mutating_action_signal(action: str, context_text: str) -> bool:
+    """Reject risky language without blocking directory enumeration."""
+    combined = f"{action} {context_text}"
+    if _MUTATING_ACTION_RE.search(combined):
+        return True
+    if _CREDENTIAL_BRUTE_FORCE_RE.search(combined):
+        return True
+    # Retain the conservative generic brute-force rejection for other actions,
+    # except the explicitly named read-only directory enumerator.
+    return bool(
+        _BRUTE_FORCE_RE.search(combined)
+        and not _DIRECTORY_ENUMERATION_RE.search(combined)
+    )
 
 
 @dataclass(frozen=True)
@@ -56,6 +84,67 @@ def _settings(config: Optional[Mapping[str, Any]] = None) -> Mapping[str, Any]:
     return source.get("authorized_local_lab_mode", {}) or {}
 
 
+def _is_local_lab_hostname(hostname: str) -> bool:
+    """Identify local fixture hostnames without weakening safety policy.
+
+    This mirrors ``core.recon_orchestrator._is_local_lab_target`` at the
+    hostname level so the preapproval gate and the recon/safety gates share
+    one definition of "local". IP literals are checked via the stdlib to
+    avoid hand-rolled octet parsing.
+    """
+    import ipaddress as _ipaddress
+
+    host = str(hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host in {"localhost", "host.docker.internal"} or "." not in host:
+        return True
+    if host.endswith((".local", ".test", ".internal", ".invalid")):
+        return True
+    try:
+        address = _ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+    )
+
+
+def _scope_allows_private_lab(
+    session_context: Mapping[str, Any] | None,
+    hostname: str,
+) -> bool:
+    """Require the session's explicit private-scope opt-in for a lab host.
+
+    The preapproval gate used to accept any allowlisted lab origin while the
+    safety kernel and recon mission required an explicit session rule carrying
+    ``allow_private: true``. That split produced half-authorized runs: the
+    job log claimed a suite preapproval while every tool was rejected by the
+    kernel. Both gates now share this single session-rule requirement.
+    """
+    import fnmatch as _fnmatch
+
+    context = session_context or {}
+    host = str(hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for rule in context.get("scope_rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        pattern = str(rule.get("pattern") or "").strip().lower()
+        if (
+            rule.get("rule_type") == "allow"
+            and bool(rule.get("allow_private", False))
+            and pattern
+            and _fnmatch.fnmatch(host, pattern)
+        ):
+            return True
+    return False
+
+
 def allowed_origins(config: Optional[Mapping[str, Any]] = None) -> set[str]:
     settings = _settings(config)
     return {
@@ -63,6 +152,72 @@ def allowed_origins(config: Optional[Mapping[str, Any]] = None) -> set[str]:
         for origin in (normalize_origin(item) for item in settings.get("allowed_origins", []))
         if origin
     }
+
+
+def is_local_lab_scope(
+    *,
+    target: str,
+    session_context: Mapping[str, Any] | None,
+) -> tuple[bool, str, str]:
+    """Shared "local lab scope" definition (no approval power).
+
+    Returns ``(in_scope, reason, origin)``. A target is in local lab scope
+    when it is a local fixture hostname AND the session carries an explicit
+    ``allow`` rule with ``allow_private: true`` matching the hostname.
+
+    This intentionally does NOT require yaml allowlist membership: the recon
+    mission uses it to apply tighter bounds and skip external perimeter
+    tools, which is a conservative behavior that is safe for any explicitly
+    scoped local target. Approval power (``is_authorized_lab_target``)
+    adds the yaml allowlist on top.
+    """
+    origin = normalize_origin(target)
+    context = session_context or {}
+    try:
+        hostname = (urlsplit(str(target)).hostname or "").lower().rstrip(".")
+    except ValueError:
+        hostname = ""
+    if not origin:
+        return False, "target origin is not a valid HTTP(S) lab URL", origin
+    if not _is_local_lab_hostname(hostname):
+        return False, "target is not a local lab hostname", origin
+    if not _scope_allows_private_lab(context, hostname):
+        return (
+            False,
+            (
+                "session scope lacks an explicit allow rule with "
+                f"allow_private:true matching '{hostname}'"
+            ),
+            origin,
+        )
+    return True, "explicitly scoped local lab target", origin
+
+
+def is_authorized_lab_target(
+    *,
+    target: str,
+    session_context: Mapping[str, Any] | None,
+    config: Optional[Mapping[str, Any]] = None,
+) -> tuple[bool, str, str]:
+    """Single truth for "explicitly authorized local lab" (approval power).
+
+    Returns ``(authorized, reason, origin)``. On top of
+    ``is_local_lab_scope`` this requires the origin to be allowlisted in
+    ``authorized_local_lab_mode``. The suite preapproval, the recon mission
+    gate, and the safety kernel all derive from these two functions, so a
+    preapproval can never claim authorization that the kernel or recon
+    mission would deny: ``is_authorized_lab_target == True`` always implies
+    ``is_local_lab_scope == True``.
+    """
+    in_scope, reason, origin = is_local_lab_scope(
+        target=target,
+        session_context=session_context,
+    )
+    if not in_scope:
+        return False, reason, origin
+    if origin not in allowed_origins(config):
+        return False, "target origin is not an allowlisted local lab", origin
+    return True, "explicitly authorized local lab suite", origin
 
 
 def issue_preapproval(
@@ -85,8 +240,13 @@ def issue_preapproval(
         return LocalLabPreapproval(False, "job did not request authorized local lab mode", origin)
     if not session_id or not bool(context.get("authorization_confirmed", False)):
         return LocalLabPreapproval(False, "explicit session authorization is required", origin)
-    if not origin or origin not in allowed_origins(config):
-        return LocalLabPreapproval(False, "target origin is not an allowlisted local lab", origin)
+    authorized, reason, _ = is_authorized_lab_target(
+        target=target,
+        session_context=context,
+        config=config,
+    )
+    if not authorized:
+        return LocalLabPreapproval(False, reason, origin)
 
     digest = stable_digest({
         "session_id": session_id,
@@ -136,7 +296,7 @@ def allows_action(
     }
     if str(risk).lower() not in allowed_risks:
         return False
-    if _MUTATING_ACTION_RE.search(f"{action} {context_text}"):
+    if _has_mutating_action_signal(action, context_text):
         return False
     return True
 

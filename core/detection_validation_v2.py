@@ -228,6 +228,9 @@ class ValidationPolicyRegistryV2:
             _policy("upload.pipeline.v2", "upload", roles=("baseline", "test", "negative_control", "reproduction"), cleanup=True, kinds=("entity_state", "retrieval_authorization"), description="Upload pipeline validation uses harmless canaries, storage state, retrieval auth, and cleanup."),
             _policy("schema.type_confusion.v2", "api_schema", subtypes=("type_confusion", "unknown_field", "method_schema"), roles=("baseline", "test", "negative_control", "reproduction"), kinds=("entity_state",), description="Typed schema mutation requires a reproducible unauthorized server-side state change."),
             _policy("parser.context_mutation.v2", "parser", roles=("baseline", "test", "negative_control", "reproduction"), kinds=("parser_state", "entity_state"), description="Parser/context differential requires typed input and semantic state evidence."),
+            _policy("injection.xpath.v2", "injection", subtypes=("xpath", "xquery"), roles=("baseline", "test", "negative_control", "reproduction"), iterations=2, thresholds={"max_jitter_ratio": 0.25}, kinds=("http_exchange",), description="XPath/XQuery injection requires a family-specific differential, controls, and clean reproduction."),
+            _policy("injection.ldap.v2", "injection", subtypes=("ldap", "ldap_filter"), roles=("baseline", "test", "negative_control", "reproduction"), iterations=2, thresholds={"max_jitter_ratio": 0.25}, kinds=("http_exchange",), description="LDAP filter injection requires a family-specific differential, controls, and clean reproduction."),
+            _policy("injection.nosql.v2", "injection", subtypes=("nosql", "mongodb", "mongo", "couchdb"), roles=("baseline", "test", "negative_control", "reproduction"), iterations=2, thresholds={"max_jitter_ratio": 0.25}, kinds=("http_exchange",), description="NoSQL/operator injection requires a family-specific differential, controls, and clean reproduction."),
         ]
 
     def list(self, active_only: bool = True) -> List[ValidationPolicyV2]:
@@ -295,6 +298,22 @@ class ValidationPolicyRegistryV2:
             return self.get("upload.pipeline.v2")
         if protocol in {"schema", "type_confusion"}:
             return self.get("schema.type_confusion.v2")
+        injection_text = " ".join(
+            str(value or "").lower()
+            for value in (
+                vuln,
+                subtype,
+                protocol,
+                candidate.title,
+                metadata.get("injection_family"),
+            )
+        )
+        if any(marker in injection_text for marker in ("xpath", "xquery")):
+            return self.get("injection.xpath.v2")
+        if any(marker in injection_text for marker in ("ldap", "ldap_filter", "distinguished_name", "dn_syntax")):
+            return self.get("injection.ldap.v2")
+        if any(marker in injection_text for marker in ("nosql", "mongodb", "mongo", "couchdb", "$where", "$gt", "$ne")):
+            return self.get("injection.nosql.v2")
         if subtype in {
             "missing_security_header", "weak_security_header", "server_version_disclosure",
             "sensitive_file_exposure", "backup_file_exposure", "admin_panel_exposure",
@@ -341,6 +360,9 @@ class ValidationEngineV2:
 
     VERSION = "2.0"
     _ERROR_SIGNATURES = re.compile(r"sql syntax|sqlstate|mysql|postgresql|sqlite|ora-\d+|odbc|root:x:0:0|/etc/passwd", re.I)
+    _XPATH_SIGNATURES = re.compile(r"xpath|xquery|xml query|invalid expression|syntax error in xpath|expected token|unterminated string", re.I)
+    _LDAP_SIGNATURES = re.compile(r"ldap(?:[_ -](?:search|bind|filter))?|invalid dn syntax|invalid filter|unwillingtoperform|sizelimit exceeded|distinguishedname|objectclass", re.I)
+    _NOSQL_SIGNATURES = re.compile(r"mongodb|mongo(?:db)?|couchdb|nosql|\$where|\$gt|\$ne|\$regex|bson|cast to objectid failed", re.I)
 
     def __init__(self, mode: Optional[str] = None, registry: Optional[ValidationPolicyRegistryV2] = None) -> None:
         # Validation is not a selectable shadow/strict lane. Candidates are
@@ -427,6 +449,11 @@ class ValidationEngineV2:
     def _family_checks(self, candidate: CandidateFindingV1, policy: ValidationPolicyV2, linked: Sequence[ObservationV1], roles: Dict[str, List[ObservationV1]], digest: str) -> tuple[Optional[bool], List[ValidationCheckV2], str, Optional[FailureClass]]:
         meta = candidate.metadata or {}
         text = lambda item: f"{item.summary} {item.response_excerpt}".strip()
+        # Family-specific parser/error signatures are evidence only when they
+        # are present in the captured request/response exchange.  Candidate
+        # titles and summaries are producer metadata and must not be able to
+        # manufacture a validation signal.
+        family_text = lambda item: f"{item.request_excerpt} {item.response_excerpt}".strip()
         def has_text(items: Sequence[ObservationV1], pattern: str) -> bool:
             return any(re.search(pattern, text(item), re.I) for item in items)
         def add(cid: str, passed: bool, reason: str, items: Sequence[ObservationV1], failure: FailureClass = "missing_evidence") -> ValidationCheckV2:
@@ -495,6 +522,70 @@ class ValidationEngineV2:
                 signal = bool(has_text(test, self._ERROR_SIGNATURES.pattern) and has_text(repro, self._ERROR_SIGNATURES.pattern))
                 checks.append(add("error_signature_test_and_reproduction", signal, "Error signature must appear in test and clean reproduction.", list(test) + list(repro), "missing_evidence"))
             return signal, checks, "SQL/LFI differential checks evaluated." if signal else "SQL/LFI signal was not reproducible under controls.", None
+
+        if policy.policy_id in {"injection.xpath.v2", "injection.ldap.v2", "injection.nosql.v2"}:
+            baseline = roles.get("baseline", [])
+            test = roles.get("test", [])
+            control = roles.get("negative_control", [])
+            repro = roles.get("reproduction", [])
+            signature = {
+                "injection.xpath.v2": self._XPATH_SIGNATURES,
+                "injection.ldap.v2": self._LDAP_SIGNATURES,
+                "injection.nosql.v2": self._NOSQL_SIGNATURES,
+            }[policy.policy_id]
+
+            def truthy(value: Any) -> bool:
+                if isinstance(value, str):
+                    return value.strip().lower() in {"1", "true", "yes", "passed", "confirmed"}
+                return bool(value)
+
+            def flag(name: str, items: Sequence[ObservationV1]) -> bool:
+                if truthy(meta.get(name)):
+                    return True
+                return any(truthy(item.metadata.get(name)) for item in items)
+
+            family_error_test = any(signature.search(family_text(item)) for item in test)
+            family_error_repro = any(signature.search(family_text(item)) for item in repro)
+            family_error_baseline = any(signature.search(family_text(item)) for item in baseline)
+            family_error_control = any(signature.search(family_text(item)) for item in control)
+            true_matches = flag("true_condition_matches_baseline", test)
+            false_differs = flag("false_condition_differs", test)
+            bypass = flag("bypass_confirmed", test) or flag("auth_bypass", test) or any(
+                str(item.metadata.get("semantic_result") or "").lower() in {"allow", "unexpected_allow"}
+                for item in test
+            )
+            reproduced = flag("reproduced", repro) or flag("clean_reproduction", repro)
+            subtype = str(meta.get("subtype") or "error").lower()
+            is_boolean = any(marker in subtype for marker in ("boolean", "bypass", "operator"))
+            is_timing = "time" in subtype or "timing" in subtype
+            timing_stable = self._timing_stable(meta, policy) if is_timing else True
+
+            if is_timing:
+                signal = timing_stable and (family_error_repro or reproduced or flag("family_signal", repro))
+            elif is_boolean:
+                signal = (true_matches and false_differs or bypass) and (reproduced or family_error_repro or flag("family_signal", test))
+            else:
+                signal = family_error_test and family_error_repro
+
+            checks = [
+                add("family_error_absent_baseline", not family_error_baseline, "Family-specific parser/error signature must be absent from baseline.", baseline, "unstable_signal"),
+                add("family_error_absent_control", not family_error_control, "Family-specific parser/error signature must be absent from negative control.", control, "unstable_signal"),
+                add("family_specific_signal", bool(signal), "A family-specific error, boolean/operator differential, or stable timing signal is required; status/keyword severity alone is insufficient.", list(test) + list(repro), "missing_evidence"),
+                add("clean_reproduction_signal", bool(family_error_repro or reproduced or (is_timing and timing_stable)), "The family signal must be present in a clean reproduction or stable timing set.", repro, "missing_evidence"),
+            ]
+            boolean_true = add("boolean_true_matches_baseline", true_matches if is_boolean else True, "True/operator condition must match the safe baseline.", test, "unstable_signal")
+            boolean_true.required = is_boolean and not bypass
+            boolean_false = add("boolean_false_differs", false_differs if is_boolean else True, "False/operator condition must differ from the safe baseline.", test, "unstable_signal")
+            boolean_false.required = is_boolean and not bypass
+            checks.extend([boolean_true, boolean_false])
+            if is_timing:
+                checks.append(add("timing_delta_stable", timing_stable, "Randomized baseline/test/control timing must exceed the jitter threshold.", linked, "unstable_signal"))
+            reason = {
+                "injection.xpath.v2": "XPath/XQuery differential checks evaluated.",
+                "injection.ldap.v2": "LDAP filter differential checks evaluated.",
+                "injection.nosql.v2": "NoSQL/operator differential checks evaluated.",
+            }[policy.policy_id]
+            return signal, checks, reason if signal else reason + " Signal was not reproducible under controls.", None
 
         if policy.policy_id == "command_injection.ssti.v2":
             marker = str(meta.get("marker") or "")
@@ -589,7 +680,10 @@ class ValidationEngineV2:
             correlation = bool(meta.get("correlation_id")) or any(item.metadata.get("correlation_id") or item.metadata.get("oob_correlation_id") for item in roles.get("oob", []))
             attributed = bool(meta.get("target_attributed")) or any(bool(item.metadata.get("target_attributed")) for item in roles.get("oob", []))
             stale = bool(meta.get("stale_callback")) or any(bool(item.metadata.get("stale_callback")) for item in roles.get("oob", []))
-            callback_control = bool(meta.get("control_without_callback")) or bool(roles.get("negative_control"))
+            callback_control = bool(meta.get("control_without_callback")) or any(
+                bool(item.metadata.get("control_without_callback"))
+                for item in roles.get("negative_control", [])
+            )
             checks = [add("dynamic_correlation", correlation, "OOB evidence must have a dynamic correlation ID.", roles.get("oob", [])), add("target_attribution", attributed, "Callback must be attributed to this tool run/target.", roles.get("oob", [])), add("stale_callback_rejected", not stale, "Stale callbacks cannot validate a current candidate.", roles.get("oob", []), "stale_evidence"), add("negative_callback_control", callback_control, "A control without callback is mandatory.", roles.get("negative_control", []), "missing_control")]
             signal = correlation and attributed and not stale
             return signal, checks, "Correlated OOB interaction reproduced." if signal else "Blind interaction lacks fresh attributed OOB evidence.", "stale_evidence" if stale else None

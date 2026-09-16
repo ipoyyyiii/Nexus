@@ -14,7 +14,16 @@ def _approval(target="http://host.docker.internal:3001/"):
     return issue_preapproval(
         session_id="session-1",
         target=target,
-        session_context={"authorization_confirmed": True},
+        session_context={
+            "authorization_confirmed": True,
+            "scope_rules": [
+                {
+                    "pattern": "host.docker.internal",
+                    "rule_type": "allow",
+                    "allow_private": True,
+                }
+            ],
+        },
         scan_config={"authorized_local_lab_mode": True},
         config=CONFIG,
     )
@@ -32,11 +41,38 @@ def test_preapproval_requires_authorized_exact_lab_origin():
     not_confirmed = issue_preapproval(
         session_id="session-1",
         target="http://host.docker.internal:3001/",
-        session_context={"authorization_confirmed": False},
+        session_context={
+            "authorization_confirmed": False,
+            "scope_rules": [
+                {
+                    "pattern": "host.docker.internal",
+                    "rule_type": "allow",
+                    "allow_private": True,
+                }
+            ],
+        },
         scan_config={"authorized_local_lab_mode": True},
         config=CONFIG,
     )
     assert not_confirmed.approved is False
+
+    missing_private_opt_in = issue_preapproval(
+        session_id="session-1",
+        target="http://host.docker.internal:3001/",
+        session_context={
+            "authorization_confirmed": True,
+            "scope_rules": [
+                {
+                    "pattern": "host.docker.internal",
+                    "rule_type": "allow",
+                }
+            ],
+        },
+        scan_config={"authorized_local_lab_mode": True},
+        config=CONFIG,
+    )
+    assert missing_private_opt_in.approved is False
+    assert "allow_private" in missing_private_opt_in.reason
 
 
 def test_preapproval_allows_bounded_action_and_blocks_destructive_action():
@@ -65,3 +101,31 @@ def test_preapproval_allows_bounded_action_and_blocks_destructive_action():
         preapproval=approval,
         config=CONFIG,
     )
+
+
+def test_directory_enumeration_is_not_misclassified_as_brute_force():
+    approval = _approval()
+    assert allows_action(
+        target="http://host.docker.internal:3001/",
+        action="Directory bruteforce on http://host.docker.internal:3001/",
+        context_text="Read-only path enumeration",
+        risk="medium",
+        preapproval=approval,
+        config=CONFIG,
+    )
+
+
+def test_credential_brute_force_remains_blocked():
+    approval = _approval()
+    for action in (
+        "Password brute-force on http://host.docker.internal:3001/login",
+        "Bruteforce credentials against http://host.docker.internal:3001/login",
+    ):
+        assert not allows_action(
+            target="http://host.docker.internal:3001/",
+            action=action,
+            context_text="Credential testing",
+            risk="medium",
+            preapproval=approval,
+            config=CONFIG,
+        )

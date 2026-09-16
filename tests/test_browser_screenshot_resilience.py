@@ -261,7 +261,9 @@ def test_browser_scope_uses_exact_allowlisted_local_lab_authorization(monkeypatc
 
     playwright_tools._require_browser_url("http://host.docker.internal:8446/benchmark/")
 
-    assert kernel.calls[-1][1]["allow_private"] is True
+    # The browser route must not pass a caller-side allow_private flag: the
+    # kernel derives private access from the session rule itself (anti-SSRF).
+    assert "allow_private" not in kernel.calls[-1][1]
 
 
 def test_browser_route_accounts_requests_and_records_responses(monkeypatch):

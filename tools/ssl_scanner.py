@@ -8,10 +8,12 @@ Usage:
 """
 
 from core.tool_transport import guarded_subprocess as subprocess
-import tempfile
-import os
 import json
-import re
+import os
+import tempfile
+from typing import Any, Dict
+from urllib.parse import urlsplit
+
 from core.tool_decorator import langchain_tool as tool
 from core.rate_limiter import rate_limiter
 from core.cancellation import check_cancelled
@@ -24,12 +26,122 @@ except ImportError:
     pass
 
 
-def _domain_of(url: str) -> str:
+def _tls_target(url: str) -> Dict[str, Any]:
+    """Classify a scanner target before asking testssl to connect.
+
+    ``testssl.sh`` accepts a host (and optionally a port), not an arbitrary
+    HTTP URL.  More importantly, sending a plain HTTP endpoint to a TLS tool
+    is an applicability mismatch, not a failed vulnerability test.  Keep the
+    distinction typed so the execution-integrity layer can account for it
+    without opening a false failure circuit breaker.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return {
+            "state": "invalid",
+            "reason": "tls_target_invalid_url",
+            "scheme": "",
+            "host": "",
+            "port": None,
+            "label": "",
+        }
+
     try:
-        from urllib.parse import urlparse
-        return urlparse(url).netloc.split(":")[0].lower()
-    except Exception:
-        return url
+        parsed = urlsplit(raw)
+    except ValueError:
+        return {
+            "state": "invalid",
+            "reason": "tls_target_invalid_url",
+            "scheme": "",
+            "host": "",
+            "port": None,
+            "label": "",
+        }
+
+    scheme = parsed.scheme.lower()
+    try:
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        host = ""
+        port = None
+
+    if not scheme or not host or parsed.username or parsed.password:
+        return {
+            "state": "invalid",
+            "reason": "tls_target_invalid_url",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "label": host,
+        }
+
+    label_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    label = label_host if port is None else f"{label_host}:{port}"
+
+    if scheme == "https":
+        return {
+            "state": "applicable",
+            "reason": "",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "label": label,
+        }
+    if scheme == "http":
+        return {
+            "state": "not_applicable",
+            "reason": "tls_not_applicable_http",
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "label": label,
+        }
+    return {
+        "state": "not_applicable",
+        "reason": "tls_scheme_unsupported",
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "label": label,
+    }
+
+
+def _domain_of(url: str) -> str:
+    """Return the host accepted by legacy callers of this module."""
+    return str(_tls_target(url).get("host") or "")
+
+
+def _testssl_target(target: Dict[str, Any]) -> str:
+    """Build a host[:port] value without passing URL paths to testssl."""
+    return str(target.get("label") or target.get("host") or "")
+
+
+def _status_payload(
+    status: str,
+    *,
+    target: Dict[str, Any],
+    reason: str,
+    error: str = "",
+    retryable: bool = False,
+) -> str:
+    payload: Dict[str, Any] = {
+        "status": status,
+        "protocol": target.get("scheme") or "",
+        "target": target.get("label") or "",
+        "reason": reason,
+    }
+    if status == "SKIPPED":
+        payload.update({
+            "skip_reason": reason,
+            "skip_class": "not_applicable",
+            "coverage_required": False,
+        })
+    if error:
+        payload["error"] = error
+    if retryable:
+        payload["retryable"] = True
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _logger():
@@ -51,6 +163,25 @@ def ssl_scanner(url: str) -> str:
     logger.add_log(tool_name, "START", f"Starting SSL/TLS scan on {url}")
     if check_cancelled(logger): return "CANCELLED: job cancelled by user."
 
+    target = _tls_target(url)
+    if target["state"] == "not_applicable":
+        reason = str(target["reason"])
+        logger.add_log(
+            tool_name,
+            "SKIPPED",
+            f"TLS scan not applicable for {target.get('label') or url}: {reason}",
+        )
+        return _status_payload("SKIPPED", target=target, reason=reason)
+    if target["state"] == "invalid":
+        reason = str(target["reason"])
+        logger.add_log(tool_name, "ERROR", f"Invalid TLS target: {reason}")
+        return _status_payload(
+            "FAILED",
+            target=target,
+            reason=reason,
+            error=reason,
+        )
+
     approved = require_approval(
         action=f"SSL/TLS scan on {url}",
         context="Running testssl.sh for comprehensive SSL/TLS analysis",
@@ -60,7 +191,8 @@ def ssl_scanner(url: str) -> str:
     if not approved:
         return "CANCELLED: approval rejected or timeout."
 
-    domain = _domain_of(url)
+    domain = _testssl_target(target)
+    output_file = ""
 
     try:
         # Create temp output file
@@ -92,7 +224,9 @@ def ssl_scanner(url: str) -> str:
             timeout=600,  # 10 minute timeout
         )
 
-        # Parse testssl JSON output
+        # Parse testssl JSON output.  A non-zero process with no structured
+        # output is an actual scanner/transport failure; it must not become a
+        # misleading "no issues found" observation.
         findings = []
         if os.path.exists(output_file):
             try:
@@ -108,8 +242,24 @@ def ssl_scanner(url: str) -> str:
             finally:
                 try:
                     os.unlink(output_file)
-                except:
+                except OSError:
                     pass
+
+        if result.returncode != 0:
+            stderr = str(result.stderr or "").strip().replace("\n", " ")[:1000]
+            reason = "tls_scan_command_failed"
+            logger.add_log(
+                tool_name,
+                "ERROR",
+                f"testssl exited with {result.returncode}: {stderr or 'no stderr'}",
+            )
+            return _status_payload(
+                "PARTIAL" if findings else "FAILED",
+                target=target,
+                reason=reason,
+                error=stderr or f"testssl exit code {result.returncode}",
+                retryable=True,
+            )
 
         # Categorize findings
         vulnerabilities = []
@@ -182,11 +332,39 @@ def ssl_scanner(url: str) -> str:
 
     except subprocess.TimeoutExpired:
         if os.path.exists(output_file):
-            os.unlink(output_file)
-        return f"ERROR: SSL/TLS scan timed out after 10 minutes for {domain}"
+            try:
+                os.unlink(output_file)
+            except OSError:
+                pass
+        return _status_payload(
+            "PARTIAL",
+            target=target,
+            reason="tls_scan_timeout",
+            error="SSL/TLS scan timed out after 10 minutes.",
+            retryable=True,
+        )
     except FileNotFoundError:
-        return "ERROR: testssl not found. Install: git clone https://github.com/drwetter/testssl.sh.git /opt/testssl"
+        if os.path.exists(output_file):
+            try:
+                os.unlink(output_file)
+            except OSError:
+                pass
+        return _status_payload(
+            "FAILED",
+            target=target,
+            reason="tls_scanner_dependency_missing",
+            error="testssl command not found.",
+        )
     except Exception as e:
         if os.path.exists(output_file):
-            os.unlink(output_file)
-        return f"ERROR: SSL/TLS scan failed: {str(e)}"
+            try:
+                os.unlink(output_file)
+            except OSError:
+                pass
+        return _status_payload(
+            "FAILED",
+            target=target,
+            reason="tls_scan_transport_or_execution_error",
+            error=str(e)[:1000],
+            retryable=True,
+        )
