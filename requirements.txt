@@ -111,7 +111,7 @@ pdfplumber==0.11.10
 pillow==12.3.0
 platformdirs==4.10.0
 playwright==1.62.0
-fpdf2
+fpdf2==2.8.8
 portalocker==2.7.0
 postgrest==2.30.0
 posthog==5.4.0

@@ -3,7 +3,8 @@
 Small maintenance utilities that are not part of the Nexus runtime live here.
 
 The Kaggle local-provider source is also kept here for reproducible operator
-setup: `kaggle_qwen_provider.py`. It is divided into four notebook sections:
+setup: `kaggle_qwen_provider.py`. It exposes the Qwen3.8 HauhauCS GGUF as
+`qwen3.8-hauhaucs`. It is divided into four notebook sections:
 bootstrap, model loading, provider startup/smoke test, and heartbeat.
 
 Run the translation helper from the repository root with:
@@ -28,6 +29,11 @@ Optional provider tuning variables are read before the model is loaded:
 The provider exposes these effective values through `/health`. A provider
 smoke test must pass with a non-empty executable action before live acceptance
 is started; `/models` returning HTTP 200 alone is not sufficient.
+
+On the Nexus side, set `NEXUS_LOCAL_LLM_MODELS=qwen3.8-hauhaucs` and keep
+`NEXUS_LOCAL_LLM_STREAMING=false` unless a provider endpoint has independently
+passed the streaming preflight. The provider URL is intentionally private
+deployment state and must not be committed.
 
 The executable smoke contract also includes a concrete `endpoint_ref` when
 `require_coverage_binding` is true. In a live run this corresponds to a

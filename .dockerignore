@@ -19,6 +19,19 @@ frontend-pentest/.next/
 .env
 *.log
 
+# Agent/editor metadata and private local state
+.commandcode/
+.aider.tags.cache*
+
+# Development-only material is not needed in the runtime image
+docs/
+tests/
+results/
+stored_reports/
+coverage.xml
+.coverage
+htmlcov/
+
 # Local generated artifacts
 reports/
 artifacts/

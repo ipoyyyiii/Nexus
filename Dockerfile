@@ -12,6 +12,7 @@ FROM python:3.11-slim@sha256:ff05d1a05204fb9f7444c435db8e8ec104e587a413280dc9ffc
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 ENV PATH="/usr/local/bin:/opt/sqlmap:/opt/commix:/opt/tplmap:/opt/testssl:${PATH}"
 # Install Playwright browsers in a shared, read-only location.  The runtime
 # containers deliberately run as UID 10001, so relying on /root/.cache makes
@@ -37,8 +38,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     nmap \
     ruby-full \
     build-essential \
+    hydra \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# The pinned scanner archives below are linux/amd64 binaries. Deploy this
+# image on an x86_64 VM; the Python/Node base images remain digest-pinned.
 
 # Install nuclei
 RUN wget -q https://github.com/projectdiscovery/nuclei/releases/download/v3.1.0/nuclei_3.1.0_linux_amd64.zip \
@@ -91,9 +96,6 @@ RUN git clone --depth 1 https://github.com/drwetter/testssl.sh.git /opt/testssl 
 
 # Install arjun
 RUN pip install --no-cache-dir arjun
-
-# Install hydra
-RUN apt-get update && apt-get install -y -qq hydra && apt-get clean
 
 # Install WPScan. Keep the version pinned so the external scanner is
 # reproducible across backend and worker images.

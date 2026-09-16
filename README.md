@@ -125,9 +125,11 @@ npm run dev
 | `GITHUB_TOKEN` | ❌ | GitHub token for secret dorking |
 | `TOKENHUB_API_KEY` | ❌ | Tencent TokenHub API key |
 | `NEXUS_LOCAL_LLM_ENABLED` | ❌ | `true` to enable local model |
-| `NEXUS_LOCAL_LLM_BASE_URL` | ❌ | ngrok URL for local LLM |
-| `NEXUS_LOCAL_LLM_API_KEY` | ❌ | dummy key for local |
-| `NEXUS_LOCAL_LLM_MODELS` | ❌ | comma-separated local model slugs |
+| `NEXUS_LOCAL_LLM_BASE_URL` | ❌ | Current Kaggle/Colab ngrok URL; `/v1` is added automatically |
+| `NEXUS_LOCAL_LLM_API_KEY` | ❌ | Shared bearer key for the local provider |
+| `NEXUS_LOCAL_LLM_MODELS` | ❌ | Current local model slug, normally `qwen3.8-hauhaucs` |
+| `NEXUS_LOCAL_LLM_STREAMING` | ❌ | Keep `false` for the proven synchronous Kaggle/Colab provider |
+| `NEXUS_LOCAL_LLM_MAX_COMPLETION_TOKENS` | ❌ | Local provider completion ceiling; default `2048` |
 | `STEALTH_MODE` | ❌ | `1` for evasive mode (0.5 req/s) |
 | `AUTO_PILOT` | ❌ | `1` to skip HITL approval |
 | `NEXUS_AUTH_VAULT_KEY` | ✅ for identity secrets | Random base64/hex key for encrypted engagement-scoped auth material |
@@ -293,8 +295,12 @@ Current Docker services:
 | `nexus-frontend` | Next.js operator UI | `3000` |
 
 The local provider is OpenAI-compatible and can run on an authorized Kaggle or
-Colab GPU runtime through `NEXUS_LOCAL_LLM_BASE_URL`. Provider availability is
-separate from backend readiness.
+Colab GPU runtime through `NEXUS_LOCAL_LLM_BASE_URL`. The current repository
+provider scripts expose the Qwen3.8 HauhauCS GGUF as
+`qwen3.8-hauhaucs` and use synchronous completions by default. After a
+provider restart, replace the URL in the private `.env` and recreate the
+backend/worker containers. Provider availability is separate from backend
+readiness.
 
 Use Nexus only against targets you own or are explicitly authorized to test.
 The platform records scope and lifecycle state, supports cancellation and
