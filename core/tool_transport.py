@@ -375,7 +375,7 @@ _COMMAND_IDS = {
     "subfinder": "subfinder_enum", "nmap": "nmap_service_scan",
     "testssl": "testssl_scan", "tplmap": "tplmap_confirmation",
     "katana": "katana_crawl", "wpscan": "wpscan_scan",
-    "graphql-cop.py": "graphql_cop", "jwt_tool.py": "jwt_tool_analysis",
+    "graphql-cop.py": "graphql_cop",
 }
 
 

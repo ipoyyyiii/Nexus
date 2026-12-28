@@ -81,7 +81,7 @@ WAF_SIGNATURES = {
         },
     },
     "ModSecurity": {
-        "headers": ["mod_security", "modsecurity", "sec-chua"],
+        "headers": ["mod_security", "modsecurity"],
         "body": ["mod_security", "modsecurity", "transaction id", "rules engine", "owasp"],
         "status_codes": [403, 406],
         "error_pages": ["not acceptable", "security violation", "mod security"],

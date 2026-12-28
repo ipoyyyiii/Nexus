@@ -177,7 +177,8 @@ def _domain_of(url: str) -> str:
     return (parsed.hostname or parsed.netloc or "").lower()
 
 import litellm
-litellm._turn_on_debug()
+if os.environ.get("LITELLM_DEBUG", "0") == "1":
+    litellm._turn_on_debug()
 
 # Suppress LiteLLM cost calculation warnings for unmapped models
 import logging
