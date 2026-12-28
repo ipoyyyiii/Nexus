@@ -68,7 +68,6 @@ jsonref==1.1.0
 jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 kubernetes==36.0.2
-lancedb==0.5.7
 langchain==0.3.30
 langchain-core==0.3.86
 langchain-openai==0.3.23

@@ -26,7 +26,7 @@ Scope utama: REST/API, browser workflow, auth/session, access control, injection
 
 ## Snapshot saat handoff
 
-- Project lokal: `~/hellyeah`
+- Project lokal: `~/Nexus`
 - Backend: FastAPI/Uvicorn di `api.py`
 - Worker: durable execution di `worker.py`
 - Frontend: Next.js/React/TypeScript di `frontend-pentest/`
@@ -67,7 +67,7 @@ http://localhost:8000/health/ready
 Perintah ini dijalankan dari integrated terminal VS Code lokal atau Terminal macOS:
 
 ```bash
-cd ~/hellyeah
+cd ~/Nexus
 code .
 
 docker compose config --quiet
@@ -1325,7 +1325,7 @@ Implemented:
 
 Verification:
 
-- Docker images `hellyeah-pentest-ai-backend` and `hellyeah-nexus-worker` built
+- Docker images `nexus-pentest-ai-backend` and `nexus-nexus-worker` built
   successfully.
 - Focused 1C–1F suite: **60 passed**.
 - Full regression suite in the rebuilt worker image: **377 passed, 10
