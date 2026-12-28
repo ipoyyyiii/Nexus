@@ -1,73 +1,71 @@
-# Nexus AI — Autonomous Pentest Agent
+# Nexus — AI-Assisted Web Security Testing Platform (In Development)
 
-> AI-powered penetration testing platform using multi-agent architecture for autonomous web security assessment.
+> **Status: In Development / Research Prototype.** The core API, worker, scope/egress guardrails, sandboxed tool wrappers, and regression tests are implemented, while live autonomous end-to-end acceptance and final report benchmarking remain in progress. See [`docs/NEXUS_SCORECARD.yaml`](docs/NEXUS_SCORECARD.yaml) for current ratings and limitations.
+>
+> **Authorization & Responsible Use:** Use Nexus only against systems you own or have explicit written authorization to test.
 
 ## Overview
 
-Nexus AI is an autonomous penetration testing platform that runs **4 AI agents** in a phased pipeline (Recon → Vulnerability Analysis → Exploitation → Risk Assessment) to discover, exploit, and report web vulnerabilities independently — mimicking a real Red Team workflow.
+Nexus is an AI-assisted web security testing platform built with FastAPI, a durable Supabase/PostgreSQL execution worker, and a Next.js operator UI. The canonical execution path routes planning and risk assessment through `ReasoningGateway` in a three-phase interactive workflow:
+
+1. **Phase 1 — Automated discovery & analysis loop** (`ReconOrchestrator` + `AutonomousWebPentestLoop`)
+2. **Phase 2 — Interactive co-pilot checkpoint** (operator review/follow-up; skipped only when `AUTO_PILOT=1` and risk is `read_only`)
+3. **Phase 3 — Assessment & reporting** (`run_gateway_assessment` + evidence-linked export)
+
+> A legacy four-stage CrewAI CLI (`agent.py`) remains in the repository for compatibility only and is bypassed by the FastAPI/worker runtime.
 
 ### Key Features
 
-- **Autonomous Scanning** — 87 built-in security tools + 15 external tools integrated
-- **Multi-Agent Architecture** — 4 agents (Recon, Analyst, Executor, Assessor) with specific models
-- **60+ Vulnerability Types** — SQLi, XSS, SSRF, XXE, SSTI, IDOR, CSRF, and more
-- **Human-in-the-Loop** — Approval checkpoints for high-risk actions
-- **Auto-Login** — Automatic login wall detection and credential request
-- **Stealth Mode** — Random delays, rotating UAs, slower scan rate
-- **Scope Rules** — Whitelist/blacklist targets via Supabase
-- **WAF Detection** — Auto-detect WAF and adjust scanning strategy
-- **Professional Reports** — Export to Markdown, PDF, and DOCX
+- **Tooling Catalog** — 103 registered `@tool` functions across `tools/` + 21 sandboxed external CLI binaries (plus headless Playwright Chromium and a passive mitmproxy addon)
+- **Fail-Closed Scope & Egress Controls** — deny-wins target scoping (`core/scope.py`) and SSRF/cloud-metadata/private-IP blocking (`core/safety_kernel.py`)
+- **Sandboxed Tool Execution** — allowlisted CLI runner (`core/sandbox_runner.py`, `core/tool_transport.py`) with `shell=False`, resource limits, timeouts, output redaction, and an AST import-boundary test
+- **Human-in-the-Loop Approvals** — approval gates for high-risk actions; `AUTO_PILOT=1` skips `read_only` pauses only
+- **Auto-Login & Browser Flows** — login wall detection and Playwright-based browser workflows
+- **WAF Heuristics & Stealth Mode** — signature-based WAF detection, rate limiting, random delays, and UA rotation
+- **Evidence-Linked Reports** — export to Markdown, PDF, and DOCX
 
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| **Backend** | Python 3.11, FastAPI, CrewAI, LangChain |
+| **Backend** | Python 3.11, FastAPI, LangChain (legacy CrewAI compatibility in `agent.py`) |
 | **Frontend** | Next.js 16, React 19, TypeScript, Tailwind CSS |
 | **Database** | Supabase (PostgreSQL) |
-| **Browser** | Playwright (headless Chromium) + mitmproxy passive |
-| **AI Models** | GLM 5.2, DeepSeek V4, Claude, GPT via OpenRouter + Local (Kaggle/Colab ngrok) |
-| **Infrastructure** | Docker, docker-compose |
+| **Browser / Proxy** | Playwright (headless Chromium) + passive mitmproxy addon |
+| **AI Models** | OpenRouter / OpenAI-compatible local LLM (Kaggle/Colab) |
+| **Infrastructure** | Docker, Docker Compose |
 
 ## External Tools Integrated
 
+21 CLI entries configured in `core/sandbox_runner.py` (`COMMANDS`), plus Playwright and a passive mitmproxy addon:
+
 | Tool | Function | Integrated In |
 |---|---|---|
-| **nuclei** | Template-based vulnerability scanning | `nuclei_tool.py` |
-| **sqlmap** | SQL injection detection & exploitation | `custom_tools.py` |
-| **commix** | Command injection exploitation | `command_injection.py` |
-| **dalfox** | XSS detection | `xss_advanced.py` |
-| **tplmap** | SSTI exploitation | `ssti_tester.py` |
-| **gobuster** | Directory brute-force | `dir_bruteforce.py` |
-| **ffuf** | Web fuzzing | `dir_bruteforce.py` |
-| **testssl.sh** | SSL/TLS testing | `ssl_scanner.py` |
-| **jwt_tool** | JWT token analysis | `auth_testing.py` |
-| **arjun** | Parameter discovery | `param_discovery.py` |
-| **hydra** | Password brute-force | `auth_recon_tools.py` |
-| **katana** | Web crawling | `web_crawler.py` |
-| **graphql-cop** | GraphQL security testing | `graphql_tester.py` |
-| **subfinder** | Subdomain enumeration | `recon_advanced.py` |
-| **httpx** | Live host probe | `hunter_pipeline.py` |
-| **naabu** | Port scanning (fast) | `hunter_pipeline.py` |
-| **gowitness** | Screenshot utility | `hunter_pipeline.py` |
-| **gau** | Historical URL gathering | `hunter_pipeline.py` |
-| **hakrawler** | JS endpoint crawling | `hunter_pipeline.py` |
-| **amass** | Asset discovery | `hunter_pipeline.py` |
-| **mitmproxy** | Passive traffic capture | `mitm_passive.py` |
-| **nmap** | Port scanning | `recon_advanced.py` |
+| **nuclei** | Template-based vulnerability scanning | `tools/nuclei_tool.py` |
+| **sqlmap** | SQL injection detection & confirmation | `tools/custom_tools.py` |
+| **commix** | Command injection confirmation | `tools/command_injection.py` |
+| **dalfox** | XSS detection & confirmation | `tools/xss_advanced.py` |
+| **tplmap** | SSTI confirmation | `tools/ssti_tester.py` |
+| **gobuster** | Directory brute-force | `tools/dir_bruteforce.py` |
+| **ffuf** | Web fuzzing | `tools/dir_bruteforce.py` |
+| **testssl.sh** | SSL/TLS testing | `tools/ssl_scanner.py` |
+| **arjun** | Parameter discovery | `tools/param_discovery.py` |
+| **hydra** | Credential testing | `tools/auth_recon_tools.py` |
+| **katana** | Web crawling | `tools/web_crawler.py` |
+| **graphql-cop** | GraphQL security testing | `tools/graphql_tester.py` |
+| **wpscan** | WordPress security scanning | `tools/wp_scanner.py` |
+| **subfinder** | Subdomain enumeration | `tools/recon_advanced.py` |
+| **nmap** | Port and service scanning (`raw-network` profile) | `tools/recon_advanced.py` |
+| **httpx-pd** | Live host probing | `tools/hunter_pipeline.py` |
+| **naabu** | Fast port scanning (`raw-network` profile) | `tools/hunter_pipeline.py` |
+| **gowitness** | Screenshot capture | `tools/hunter_pipeline.py` |
+| **gau** | Historical URL gathering | `tools/hunter_pipeline.py` |
+| **hakrawler** | JS/endpoint crawling | `tools/hunter_pipeline.py` |
+| **amass** | Passive asset discovery | `tools/hunter_pipeline.py` |
+| **playwright** | Headless Chromium browser automation | `tools/playwright_tools.py` |
+| **mitmproxy** | Passive traffic capture addon (not subprocess-spawned) | `tools/mitm_passive.py` |
 
-## Vulnerability Coverage
-
-| Category | Types | Tools |
-|---|---|---|
-| **Injection** | SQLi, NoSQLi, XSS, SSTI, CMDi, LDAP, XPath, XXE | 19 types |
-| **Auth & Session** | Session Fixation, JWT Weakness, 2FA Bypass, OAuth | 14 types |
-| **Access Control** | IDOR, Privilege Escalation, Mass Assignment | 9 types |
-| **Client-Side** | Clickjacking, CORS, Reverse Tabnapping, Prototype Pollution | 7 types |
-| **Server-Side** | SSRF, LFI/RFI, Deserialization, File Upload | 9 types |
-| **Recon & Infra** | Misconfiguration, Subdomain Takeover, DNS Rebinding | 11 types |
-
-**Total: 60+ vulnerability types**
+*Note: `tools/auth_testing.py` currently performs pure-Python JWT decoding/claim inspection; the external `jwt_tool` binary is not installed in the container image.*
 
 ## Installation
 
@@ -75,14 +73,14 @@ Nexus AI is an autonomous penetration testing platform that runs **4 AI agents**
 
 ```bash
 # Clone repository
-git clone <repo-url> && cd hellyeah
+git clone https://github.com/ipoyyyiii/Nexus.git && cd Nexus
 
 # Configure environment
 cp .env.example .env
 # Edit .env with your API keys
 
 # Build and run
-docker-compose up --build
+docker compose up --build
 
 # Backend: http://localhost:8000
 # Frontend: http://localhost:3000
@@ -91,7 +89,7 @@ docker-compose up --build
 ### Manual Installation
 
 ```bash
-# Backend
+# Backend (Python 3.11)
 pip install -r requirements.txt
 playwright install chromium
 playwright install-deps
@@ -101,7 +99,7 @@ apt install nmap hydra -y
 pip install sqlmap arjun
 git clone https://github.com/sqlmapproject/sqlmap.git /opt/sqlmap
 git clone https://github.com/commixproject/commix.git /opt/commix
-# ... (see Dockerfile for complete list)
+# ... (see Dockerfile for the pinned build and complete tool list)
 
 # Run backend
 uvicorn api:app --host 0.0.0.0 --port 8000
@@ -116,24 +114,23 @@ npm run dev
 
 | Variable | Required | Description |
 |---|---|---|
-| `OPENROUTER_API_KEY` | ✅ | API key for LLM access |
-| `SUPABASE_URL` | ✅ | Supabase project URL |
-| `SUPABASE_KEY` | ✅ | Supabase anon key |
-| `NEXUS_API_KEY` | ✅ | API authentication key |
-| `SHODAN_API_KEY` | ❌ | Shodan API key (OSINT) |
-| `CENSYS_PAT` | ❌ | Censys Personal Access Token |
-| `GITHUB_TOKEN` | ❌ | GitHub token for secret dorking |
-| `TOKENHUB_API_KEY` | ❌ | Tencent TokenHub API key |
-| `NEXUS_LOCAL_LLM_ENABLED` | ❌ | `true` to enable local model |
-| `NEXUS_LOCAL_LLM_BASE_URL` | ❌ | Current Kaggle/Colab ngrok URL; `/v1` is added automatically |
-| `NEXUS_LOCAL_LLM_API_KEY` | ❌ | Shared bearer key for the local provider |
-| `NEXUS_LOCAL_LLM_MODELS` | ❌ | Current local model slug, normally `qwen3.8-hauhaucs` |
-| `NEXUS_LOCAL_LLM_STREAMING` | ❌ | Keep `false` for the proven synchronous Kaggle/Colab provider |
-| `NEXUS_LOCAL_LLM_MAX_COMPLETION_TOKENS` | ❌ | Local provider completion ceiling; default `2048` |
-| `STEALTH_MODE` | ❌ | `1` for evasive mode (0.5 req/s) |
-| `AUTO_PILOT` | ❌ | `1` to skip HITL approval |
-| `NEXUS_AUTH_VAULT_KEY` | ✅ for identity secrets | Random base64/hex key for encrypted engagement-scoped auth material |
-
+| `OPENROUTER_API_KEY` | Yes | API key for LLM access |
+| `SUPABASE_URL` | Yes | Supabase project URL |
+| `SUPABASE_KEY` | Yes | Supabase key |
+| `NEXUS_API_KEY` | Yes | API authentication key |
+| `SHODAN_API_KEY` | No | Shodan API key (OSINT) |
+| `CENSYS_PAT` | No | Censys Personal Access Token |
+| `GITHUB_TOKEN` | No | GitHub token for secret dorking |
+| `TOKENHUB_API_KEY` | No | Tencent TokenHub API key |
+| `NEXUS_LOCAL_LLM_ENABLED` | No | `true` to enable local model |
+| `NEXUS_LOCAL_LLM_BASE_URL` | No | Current Kaggle/Colab ngrok URL; `/v1` is added automatically |
+| `NEXUS_LOCAL_LLM_API_KEY` | No | Shared bearer key for the local provider |
+| `NEXUS_LOCAL_LLM_MODELS` | No | Current local model slug, e.g. `qwen3.8-hauhaucs` |
+| `NEXUS_LOCAL_LLM_STREAMING` | No | Keep `false` for synchronous Kaggle/Colab providers |
+| `NEXUS_LOCAL_LLM_MAX_COMPLETION_TOKENS` | No | Local provider completion ceiling; default `2048` |
+| `STEALTH_MODE` | No | `1` for slower evasive rate-limiting mode (0.5 req/s) |
+| `AUTO_PILOT` | No | `1` to skip `read_only` HITL pauses only (mutation, credential, upload, and raw-network actions still require approval) |
+| `NEXUS_AUTH_VAULT_KEY` | For identity secrets | Random base64/hex key for encrypted engagement-scoped auth material |
 
 ## API Endpoints
 
@@ -152,7 +149,7 @@ npm run dev
 | `GET` | `/sessions/{session_id}/workflow/planner-decisions` | Inspect deterministic ranking and skip/stop reasons |
 | `GET` | `/job/{job_id}/report.md` | Download report |
 | `GET` | `/job/{job_id}/export` | Export (md/pdf/docx) |
-| `POST` | `/checkpoint/respond` | Approve/reject HITL |
+| `POST` | `/checkpoint/respond` | Approve/reject HITL checkpoint |
 | `POST` | `/auth/respond` | Submit credentials |
 | `GET` | `/sessions` | List sessions |
 | `POST` | `/sessions` | Create setup wizard session |
@@ -160,7 +157,6 @@ npm run dev
 | `POST` | `/sessions/{session_id}/messages` | Send a natural-language chat message |
 | `POST` | `/scope-rules` | Create scope rule |
 | `GET` | `/sessions/{session_id}/workflow` | Load workflow state |
-| `POST` | `/sessions/{session_id}/workflow/plan` | Generate evidence-driven next-step proposal |
 | `POST` | `/sessions/{session_id}/workflow/actions/{action_id}/approve` | Approve a proposed action |
 | `POST` | `/sessions/{session_id}/workflow/actions/{action_id}/reject` | Reject a proposed action |
 | `GET` | `/sessions/{session_id}/workflow/progress` | Read objective progress |
@@ -173,95 +169,7 @@ npm run dev
 | `GET` | `/sessions/{session_id}/workflow/report` | Generate evidence-linked report |
 | `GET` | `/sessions/{session_id}/jobs/latest` | Restore latest durable job |
 
-
 ## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Frontend (Next.js)                     │
-│              Chat UI + Scan Config + Reports              │
-└───────────────────────────┬─────────────────────────────┘
-                            │ API Calls
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│                 Backend (FastAPI + CrewAI)                │
-│                                                          │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐ │
-│  │  Recon   │→ │ Analyst  │→ │ Executor │→ │ Assessor │ │
-│  │  Agent   │  │  Agent   │  │  Agent   │  │  Agent   │ │
-│  └──────────┘  └──────────┘  └──────────┘  └──────────┘ │
-│       │              │             │              │       │
-│       ▼              ▼             ▼              ▼       │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │           87 Custom Tools + 15 External Tools       │ │
-│  │   sqlmap | dalfox | commix | nuclei | nmap | ...    │ │
-│  └─────────────────────────────────────────────────────┘ │
-└───────────────────────────┬─────────────────────────────┘
-                            │
-                            ▼
-┌─────────────────────────────────────────────────────────┐
-│                     Supabase (PostgreSQL)                 │
-│          Sessions | Messages | Scope Rules | Memory       │
-└─────────────────────────────────────────────────────────┘
-```
-
-## Stealth Mode
-
-Enable via frontend toggle or environment variable:
-
-```bash
-# Via environment
-STEALTH_MODE=1
-
-# Or via frontend toggle (next to Auto-Pilot)
-```
-
-**Stealth mode activates:**
-- Rate limit: 0.5 req/s (down from 2.0 req/s)
-- Random delay: 1.5-6s between requests
-- Random User-Agent rotation
-- External tools: `--random-agent`, `--delay=1`, `--threads=1`
-- Nuclei: `-rl 10`, `-bs 3`, `-delay 1s`
-
-## Auto-Pilot Mode
-
-Enable via frontend toggle:
-
-```bash
-# All HITL approvals auto-approved
-AUTO_PILOT=1
-```
-
-## False Positive Reduction
-
-The platform uses multiple techniques to reduce false positives:
-
-| Technique | Impact |
-|---|---|
-| Tightened Error Patterns | -30% FP |
-| Baseline Exclusion | -40% FP |
-| Body Change Gate | -20% FP |
-| Confirmation Step (safe payload) | -30% FP |
-| Temporal Consistency (3x request) | -15% FP |
-| Semantic Response Diff | -10% FP |
-| Application Fingerprinting | Framework-aware detection |
-| External Tool Verification | sqlmap/dalfox/commix confirmation |
-| Entropy Analysis | High entropy diff detection |
-
-**Overall FP Reduction: ~70-80%**
-
-## Report Format
-
-Reports available in 3 formats:
-- **Markdown** (GFM) — Default, with severity badges and collapsible sections
-- **PDF** — Via fpdf2 library
-- **DOCX** — Via python-docx library
-
-## Current Implementation and Evaluation Status
-
-The sections above describe the original product vision, configured coverage,
-and tool catalog. The current implementation has evolved into an AI-native
-execution architecture:
 
 ```text
 Next.js UI
@@ -271,20 +179,16 @@ FastAPI API ───────────────► Supabase/PostgreSQL
     │                         durable sessions, jobs,
     │                         evidence, validation, telemetry
     ▼
-Durable execution worker
+Durable execution worker (`worker.py`)
     │
     ├── AI Reasoning Gateway
     │      hypotheses, next actions, adaptation, retest proposals
-    ├── Scope / authorization / lifecycle controls
-    ├── Structured HTTP, browser, recon, auth, API, and OOB tools
+    ├── Scope / authorization / lifecycle controls (`core/scope.py`, `core/safety_kernel.py`)
+    ├── Sandboxed CLI & browser tools (`core/sandbox_runner.py`, `core/tool_transport.py`)
     └── Evidence → validation → report pipeline
 ```
 
-The AI model is the reasoning and planning layer. It proposes hypotheses and
-actions, while scope enforcement, action accounting, evidence integrity,
-validation, cancellation, cleanup, and durable audit records remain outside
-the model. A successful provider health check is not the same as a validated
-finding.
+The AI model is the reasoning and planning layer. It proposes hypotheses and actions, while scope enforcement, action accounting, evidence integrity, validation, cancellation, cleanup, and durable audit records remain outside the model. A successful provider health check is not the same as a validated finding.
 
 Current Docker services:
 
@@ -294,18 +198,49 @@ Current Docker services:
 | `nexus-worker` | Durable background execution | internal |
 | `nexus-frontend` | Next.js operator UI | `3000` |
 
-The local provider is OpenAI-compatible and can run on an authorized Kaggle or
-Colab GPU runtime through `NEXUS_LOCAL_LLM_BASE_URL`. The current repository
-provider scripts expose the Qwen3.8 HauhauCS GGUF as
-`qwen3.8-hauhaucs` and use synchronous completions by default. After a
-provider restart, replace the URL in the private `.env` and recreate the
-backend/worker containers. Provider availability is separate from backend
-readiness.
+## Stealth Mode
 
-Use Nexus only against targets you own or are explicitly authorized to test.
-The platform records scope and lifecycle state, supports cancellation and
-cleanup, redacts sensitive material, and fails closed when authorization or
-evidence is insufficient.
+Enable via frontend toggle or environment variable:
+
+```bash
+STEALTH_MODE=1
+```
+
+**Stealth mode activates:**
+- Rate limit: 0.5 req/s (down from 2.0 req/s)
+- Random delay: 1.5–6s between requests
+- Random User-Agent rotation
+- External tool flags such as `--random-agent`, `--delay=1`, `--threads=1` where supported
+- Nuclei: `-rl 10`, `-bs 3`, `-delay 1s`
+
+## Auto-Pilot Mode
+
+```bash
+AUTO_PILOT=1
+```
+
+In `core/checkpoint.py`, `AUTO_PILOT=1` only auto-approves `read_only` pauses. Mutation, credential, upload, and raw-network actions always require explicit operator approval.
+
+## False Positive Reduction Techniques
+
+The platform implements the following checks to reduce false positives (live benchmark reduction percentages have not yet been formally measured):
+
+- Tightened error patterns and baseline exclusion
+- Body-change gating and entropy analysis
+- Safe-payload confirmation steps and multi-request consistency checks
+- Semantic response diffing and application fingerprinting
+- External tool verification (`sqlmap`, `dalfox`, `commix`)
+
+## Report Format
+
+Reports can be exported in 3 formats:
+- **Markdown** (GFM) — default, with severity badges and collapsible sections
+- **PDF** — via `fpdf2`
+- **DOCX** — via `python-docx`
+
+## Current Implementation and Evaluation Status
+
+The local provider is OpenAI-compatible and can run on an authorized Kaggle or Colab GPU runtime through `NEXUS_LOCAL_LLM_BASE_URL`. The current repository provider scripts expose the Qwen3.8 HauhauCS GGUF as `qwen3.8-hauhaucs` and use synchronous completions by default. After a provider restart, replace the URL in the private `.env` and recreate the backend/worker containers. Provider availability is separate from backend readiness.
 
 ### Repository layout
 
@@ -342,27 +277,15 @@ For an explicitly authorized local-lab matrix:
 python -m core.live_lab_matrix --confirm
 ```
 
-This matrix proves reachability and surface only; it is not a substitute for
-full vulnerability detection, authenticated workflows, or hidden-label
-benchmark evaluation.
+This matrix proves reachability and surface only; it is not a substitute for full vulnerability detection, authenticated workflows, or hidden-label benchmark evaluation.
 
 ### Project records
 
-- [`docs/PROJECT_HANDOFF.md`](docs/PROJECT_HANDOFF.md) — architecture, scope,
-  decisions, and current handoff.
-- [`docs/NEXUS_CONTEXT_MEMORY.md`](docs/NEXUS_CONTEXT_MEMORY.md) — persistent
-  Phase 0–6 roadmap and resume context.
-- [`docs/NEXUS_UPGRADE_LEDGER.md`](docs/NEXUS_UPGRADE_LEDGER.md) — upgrade
-  history, evidence, and limitations.
-- [`docs/NEXUS_EVENT_LOG.md`](docs/NEXUS_EVENT_LOG.md) — append-only project
-  event log.
-- [`docs/NEXUS_SCORECARD.yaml`](docs/NEXUS_SCORECARD.yaml) — evaluation
-  criteria and rating decisions.
+- [`docs/PROJECT_HANDOFF.md`](docs/PROJECT_HANDOFF.md) — architecture, scope, decisions, and current handoff.
+- [`docs/NEXUS_CONTEXT_MEMORY.md`](docs/NEXUS_CONTEXT_MEMORY.md) — persistent Phase 0–6 roadmap and resume context.
+- [`docs/NEXUS_UPGRADE_LEDGER.md`](docs/NEXUS_UPGRADE_LEDGER.md) — upgrade history, evidence, and limitations.
+- [`docs/NEXUS_EVENT_LOG.md`](docs/NEXUS_EVENT_LOG.md) — append-only project event log.
+- [`docs/NEXUS_SCORECARD.yaml`](docs/NEXUS_SCORECARD.yaml) — evaluation criteria and rating decisions.
 - [`results/README.md`](results/README.md) — generated-artifact policy.
 
-The current scorecard keeps unproven areas—such as authenticated identity
-matrices, deep business-logic chains, impact proof, and full live-lab recall—
-separate from code-only test results. Phase 1F live acceptance remains an
-explicit evidence gate and is not marked passed until a live provider run
-proves durable reasoning, dispatch, tool outcomes, and validation integrity
-together.
+The current scorecard keeps unproven areas—such as authenticated identity matrices, deep business-logic chains, impact proof, and full live-lab recall—separate from code-only test results. Phase 1F live acceptance remains an explicit evidence gate and is not marked passed until a live provider run proves durable reasoning, dispatch, tool outcomes, and validation integrity together.
